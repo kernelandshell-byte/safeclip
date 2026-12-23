@@ -81,7 +81,12 @@ function startSafeClip(stored) {
     local,
     session,
     send,
-    copy: (text, page = PAGE.origin, sender = PAGE) => send({ type: "CLIP_COPY", text, page }, sender),
+    handIn: (text, page = PAGE.origin, sender = PAGE) => send({ type: "CLIP_COPY", text, page }, sender),
+    // Someone copying takes a moment each time. Without that it looks like a page doing it.
+    copy: (...args) => {
+      clock.offset += 1000;
+      return app.handIn(...args);
+    },
     setup: (allowRecent = false) =>
       send({ type: "SETUP_PASSPHRASE", passphrase: PASS, allowRecentWithoutPassphrase: allowRecent }),
     unlock: (passphrase = PASS) => send({ type: "UNLOCK", passphrase }),
@@ -91,12 +96,8 @@ function startSafeClip(stored) {
     texts: async () => (await app.items()).map((item) => item.text),
     find: async (text) => (await app.items()).find((item) => item.text === text),
     star: async (text, folder = "Work") => send({ type: "SAVE_ITEM", id: (await app.find(text)).id, folder }),
-    // Each copy gets its own timestamp, the way real ones do.
     copyAll: async (texts) => {
-      for (const text of texts) {
-        clock.offset += 10;
-        await app.copy(text);
-      }
+      for (const text of texts) await app.copy(text);
     },
   };
   return app;
@@ -200,9 +201,69 @@ test("the inbox keeps the newest 100, skips damaged ones, and survives a failed 
 test("copies arriving at the same time are all kept", async () => {
   const app = startSafeClip();
   await app.setup();
-  await Promise.all(numbered("burst", 10).map((text) => app.copy(text)));
+  const fromTab = (id) => ({ ...PAGE, tab: { id } });
+  await Promise.all(numbered("burst", 10).map((text, i) => app.handIn(text, PAGE.origin, fromTab(i))));
   assert.equal((await app.texts()).length, 10);
 });
+
+for (const locked of [false, true]) {
+  test(`a page firing off copies can't push out the rest (locked: ${locked})`, async () => {
+    const app = startSafeClip();
+    await app.setup();
+    if (locked) await app.lock();
+    await app.copyAll(numbered("mine", 99));
+    app.clock.offset += 1000;
+    for (let i = 0; i < 120; i++) {
+      app.clock.offset += 40;
+      await app.handIn(`junk ${i}`);
+    }
+    if (locked) await app.unlock();
+    const texts = await app.texts();
+    assert.deepEqual([texts.length, texts[0], texts.at(-1)], [100, "junk 119", "mine 0"]);
+  });
+}
+
+test("a burst never replaces something that was already there", async () => {
+  const app = startSafeClip();
+  await app.setup();
+  await app.copyAll(["old", "other"]);
+  await app.copy("old");
+  await app.handIn("junk");
+  assert.deepEqual(await app.texts(), ["junk", "old", "other"]);
+  await app.star("junk");
+  await app.handIn("more junk");
+  assert.equal((await app.texts()).length, 4, "and not something that was starred meanwhile");
+});
+
+test("handing in the same text over and over doesn't keep the vault open", async () => {
+  const app = startSafeClip();
+  await app.setup();
+  await app.copy("same");
+  const { lockAt } = app.session.dump();
+  app.clock.offset += 10 * 60 * 1000;
+  await app.copy("same");
+  assert.equal(app.session.dump().lockAt, lockAt);
+  await app.copy("new");
+  assert.ok(app.session.dump().lockAt > lockAt);
+});
+
+for (const locked of [false, true]) {
+  test(`clips from when the clock ran ahead don't push out new ones (locked: ${locked})`, async () => {
+    const app = startSafeClip();
+    await app.setup();
+    const month = 30 * 24 * 3600 * 1000;
+    app.clock.offset += month;
+    await app.unlock();
+    await app.copyAll(numbered("early", 100));
+    app.clock.offset -= month;
+    if (locked) await app.lock();
+    await app.copyAll(["new 1", "new 2", "new 3"]);
+    if (locked) await app.unlock();
+    const texts = await app.texts();
+    assert.deepEqual(texts.slice(0, 5), ["new 3", "new 2", "new 1", "early 99", "early 98"]);
+    assert.equal(texts.length, 100);
+  });
+}
 
 test("copying something again moves it to the top instead of adding it twice", async () => {
   const app = startSafeClip();
@@ -232,6 +293,9 @@ test("a clip over the limit is cut and marked as such", async () => {
   const [long, exact] = await app.items();
   assert.deepEqual([long.text.length, long.truncated], [20000, true]);
   assert.deepEqual([exact.text.length, exact.truncated], [20000, undefined]);
+  // Written by hand it can wait for an answer, so nothing has to be cut.
+  const refused = await app.send({ type: "SAVE_ITEM", text: "z".repeat(20001) });
+  assert.deepEqual([refused.reason, refused.limit, (await app.items()).length], ["too-long", 20000, 2]);
 });
 
 test("a full Saved refuses another item instead of deleting it", async () => {
@@ -278,6 +342,70 @@ test("wrong passphrases are throttled, also when fired all at once", async () =>
   assert.equal((await app.unlock()).ok, false, "even the right one has to wait");
   app.clock.offset += 31 * 1000;
   assert.equal((await app.unlock()).ok, true);
+});
+
+test("a full disk doesn't keep the right passphrase out", async () => {
+  const app = startSafeClip();
+  await app.setup();
+  await app.copy("a");
+  await app.lock();
+  await app.unlock("wrong guess");
+  app.local.set = async () => {
+    throw new Error("Resource::kQuotaBytes quota exceeded");
+  };
+  assert.equal((await app.unlock("wrong guess")).reason, "storage-full");
+  assert.equal((await app.unlock()).ok, true);
+  assert.deepEqual(await app.texts(), ["a"]);
+});
+
+test("a session never exists without its deadline", async () => {
+  const app = startSafeClip();
+  const set = app.session.set;
+  app.session.set = async (changes) => {
+    await set(changes);
+    const { activeKeyJwk, lockAt } = app.session.dump();
+    assert.ok(!activeKeyJwk || lockAt);
+  };
+  assert.equal((await app.setup()).ok, true);
+  await app.lock();
+  assert.equal((await app.unlock()).ok, true);
+  await app.lock();
+  assert.equal(
+    (await app.send({ type: "ROTATE_PASSPHRASE", oldPassphrase: PASS, newPassphrase: "a brand new one" })).ok,
+    true
+  );
+});
+
+test("sealed copies left behind by an interrupted unlock still turn up", async () => {
+  const start = async () => {
+    const app = startSafeClip();
+    await app.setup();
+    await app.copy("before");
+    await app.lock();
+    await app.copyAll(["sealed"]);
+    const set = app.local.set;
+    app.local.set = async (changes) => {
+      if (changes.history) throw new Error("killed");
+      return set(changes);
+    };
+    await app.unlock();
+    assert.equal(app.local.dump().inbox.length, 1);
+    return { app, repair: () => (app.local.set = set) };
+  };
+
+  const listed = await start();
+  assert.deepEqual(await listed.app.texts(), ["before"], "reading works, whatever happens to the write");
+  const { backup } = await listed.app.send({ type: "EXPORT_BACKUP" });
+  assert.equal(backup.history.length, 2, "a backup has them, even if they can't be moved");
+  listed.repair();
+  assert.deepEqual(await listed.app.texts(), ["sealed", "before"]);
+  assert.deepEqual(listed.app.local.dump().inbox, []);
+
+  const cleared = await start();
+  cleared.repair();
+  await cleared.app.send({ type: "CLEAR_RECENT" });
+  assert.deepEqual(cleared.app.local.dump().inbox, []);
+  assert.deepEqual(await cleared.app.texts(), []);
 });
 
 test("the deadline locks the vault even if the alarm never fires", async () => {
@@ -379,6 +507,7 @@ test("ignored sites are never recorded, wherever the copy happens in them", asyn
   await app.copy("in a frame on the site", "https://bank.nl", frame("https://widgets.com"));
   await app.copy("in a frame of the site", "https://shop.com", frame("https://bank.nl"));
   await app.copy("in a sandboxed frame", "https://bank.nl", frame("null"));
+  await app.copy("with a trailing dot", "https://bank.nl.", frame("https://bank.nl."));
   assert.deepEqual(await app.texts(), []);
   await app.copy("lookalike", "https://notbank.nl", frame("https://notbank.nl"));
   await ignore("bank.nl", false);
@@ -519,6 +648,30 @@ test("merging adds what is missing and keeps the rest", async () => {
   assert.deepEqual((await app.texts()).sort(), ["mine", "shared", "theirs"]);
 });
 
+test("merging never pushes out what is already in Recent", async () => {
+  const older = await backupWith(numbered("theirs", 100), []);
+  const app = startSafeClip();
+  await app.setup();
+  app.clock.offset += 3600 * 1000;
+  await app.unlock();
+  await app.copyAll(numbered("mine", 40));
+  const merge = (backup) =>
+    app.send({ type: "IMPORT_BACKUP", mode: "merge", backup, backupPassphrase: "backup passphrase" });
+
+  const res = await merge(older);
+  assert.deepEqual([res.added, res.recentOverLimit], [60, 40]);
+  const texts = await app.texts();
+  assert.equal(texts.length, 100);
+  assert.equal(texts.filter((text) => text.startsWith("mine")).length, 40);
+  assert.ok(texts.includes("theirs 99") && !texts.includes("theirs 39"), "the newest of theirs go first");
+
+  await app.send({ type: "CLEAR_RECENT" });
+  await app.copyAll(numbered("mine", 40));
+  app.clock.offset -= 7 * 24 * 3600 * 1000; // now everything in the file is newer
+  assert.equal((await merge(older)).added, 60);
+  assert.equal((await app.texts()).filter((text) => text.startsWith("mine")).length, 40);
+});
+
 test("merging a backup of this same vault needs no passphrase", async () => {
   const app = startSafeClip();
   await app.setup();
@@ -546,9 +699,12 @@ test("replacing takes both passphrases, and changes nothing if either is wrong",
 
   assert.equal((await replace(PASS, "backup passphrase")).ok, true);
   assert.deepEqual((await app.texts()).sort(), ["their saved", "theirs"]);
+  // The backup had Recent open without a passphrase. This vault didn't, so it stays that way.
+  assert.equal(app.local.dump().recentKeyJwk, undefined);
   await app.lock();
-  assert.deepEqual(await app.texts(), ["theirs"]);
+  assert.deepEqual(await app.texts(), []);
   assert.equal((await app.unlock("backup passphrase")).ok, true);
+  assert.equal((await app.texts()).length, 2);
 });
 
 test("copies made while locked still work after restoring, and after a new passphrase", async () => {

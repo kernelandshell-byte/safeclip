@@ -18,6 +18,7 @@ const SAVED_LIMIT = 300;
 const MAX_CLIP_CHARS = 20000; // content.js sends one more than this, so a cut-off clip can be flagged
 const MAX_NAME_CHARS = 60; // folders and labels
 const MIN_PASSPHRASE_CHARS = 8;
+const BURST_MS = 500; // nobody copies twice from one tab this fast, but a page can
 
 const KDF_ITERATIONS = 600000;
 const LEGACY_KDF_ITERATIONS = 300000; // vaults from 1.0.x, which didn't record a count
@@ -134,7 +135,7 @@ async function deriveKeyFromPassphrase(passphrase, saltB64, iterations) {
     { name: "PBKDF2", salt: base64ToBytes(saltB64), iterations, hash: "SHA-256" },
     baseKey,
     { name: "AES-GCM", length: 256 },
-    true, // cacheSessionKey() has to export it
+    true, // startSession() has to export it
     ["encrypt", "decrypt"]
   );
 }
@@ -204,8 +205,22 @@ async function openEntry(entry, keys) {
   return { entry, envelope: null, key: null };
 }
 
-function openHistory(history, keys) {
-  return Promise.all(history.map((entry) => openEntry(entry, keys)));
+// A clock that ran ahead for a while leaves Recent items dated in the future.
+// Those would stay the newest, and push every new copy out of a full Recent. So
+// they are dated just before now instead, in the order they had.
+async function openHistory(history, keys) {
+  const items = await Promise.all(history.map((entry) => openEntry(entry, keys)));
+  const now = Date.now();
+  const early = items
+    .filter((item) => isRecent(item) && item.envelope.ts > now)
+    .sort((a, b) => b.envelope.ts - a.envelope.ts);
+  await Promise.all(
+    early.map(async (item, i) => {
+      item.envelope.ts = now - 1 - i;
+      item.entry = await sealEntry(item.envelope, item.key, item.entry.id);
+    })
+  );
+  return items;
 }
 
 // Puts every entry under the key its tier calls for. Entries already there, or
@@ -233,21 +248,27 @@ function pruneRecent(items) {
   return [...items.filter((item) => !isRecent(item)), ...recent].map((item) => item.entry);
 }
 
-// Adds a copy to Recent. One that is already there moves up instead of doubling.
+// Adds a copy to Recent, on top. One that is already there moves up instead of
+// doubling.
 async function withCopy(items, envelope, key) {
   const readable = items.filter((item) => item.envelope);
   const newest = readable.reduce((a, b) => (a && a.envelope.ts > b.envelope.ts ? a : b), null);
   if (newest?.envelope.text === envelope.text) return items;
-  const entry = await sealEntry(envelope, key, crypto.randomUUID());
+  const lastTs = Math.max(0, ...items.filter(isRecent).map((item) => item.envelope.ts));
+  const dated = { ...envelope, ts: Math.max(envelope.ts, lastTs + 1) };
+  const entry = await sealEntry(dated, key, crypto.randomUUID());
   const others = items.filter((item) => !(isRecent(item) && item.envelope.text === envelope.text));
-  return [...others, { entry, envelope }];
+  return [...others, { entry, envelope: dated, key }];
 }
 
 // ---------- Session key cache (memory-only, wiped when Chrome fully closes) ----------
 
-async function cacheSessionKey(key, config) {
-  const jwk = await crypto.subtle.exportKey("jwk", key);
-  await chrome.storage.session.set({ activeKeyJwk: jwk, activeKeySalt: config.saltB64 });
+// The key and its deadline go in together, so there is never one without the other.
+async function startSession(key, config) {
+  const activeKeyJwk = await crypto.subtle.exportKey("jwk", key);
+  const lockAt = await getNextLockAt();
+  await chrome.storage.session.set({ activeKeyJwk, activeKeySalt: config.saltB64, lockAt });
+  await setLockAlarm(lockAt);
 }
 
 async function getSessionKey(config) {
@@ -334,20 +355,25 @@ async function readInbox() {
   return inbox;
 }
 
-async function addToInbox(envelope, config) {
+// `replacedId` is a copy this one takes the place of, if any.
+async function addToInbox(envelope, config, replacedId) {
   const sender = await crypto.subtle.generateKey(ECDH, true, ["deriveBits"]);
   const senderKey = bufToBase64(await crypto.subtle.exportKey("raw", sender.publicKey));
   const inboxKey = await importInboxPublicKey(config.inboxPublicKey);
   const key = await deriveInboxKey(sender.privateKey, inboxKey, senderKey);
   const sealed = { ...(await sealEntry(envelope, key, crypto.randomUUID())), senderKey };
   // Nothing in here can be read right now, so the order is all there is to go by.
-  await chrome.storage.local.set({ inbox: [...(await readInbox()), sealed].slice(-RECENT_LIMIT) });
+  const others = (await readInbox()).filter((other) => other.id !== replacedId);
+  await chrome.storage.local.set({ inbox: [...others, sealed].slice(-RECENT_LIMIT) });
+  return sealed.id;
 }
 
-// Moves what was copied while locked into Recent.
-async function emptyInbox(config, passKey) {
+// The whole vault, with what was copied while locked added to Recent.
+async function openWithInbox(config, passKey) {
+  const recentKey = config.allowRecentWithoutPassphrase ? await getOrCreateRecentKey() : null;
+  let items = await openHistory(await readHistory(), [passKey, recentKey]);
   const inbox = await readInbox();
-  if (inbox.length === 0) return;
+  if (inbox.length === 0) return items;
 
   const pkcs8 = await decryptBytes(passKey, config.inboxPrivateKey, INBOX_CONTEXT);
   const privateKey = await crypto.subtle.importKey("pkcs8", pkcs8, ECDH, false, ["deriveBits"]);
@@ -363,25 +389,37 @@ async function emptyInbox(config, passKey) {
     })
   );
 
-  const recentKey = config.allowRecentWithoutPassphrase ? await getOrCreateRecentKey() : null;
-  let items = await openHistory(await readHistory(), [passKey, recentKey]);
   for (const envelope of opened) {
     if (envelope) items = await withCopy(items, envelope, recentKey || passKey);
   }
+  return items;
+}
+
+// Moves what was copied while locked into Recent. Unlocking does this, and
+// anything that shows or exports the vault does it again, in case that was
+// interrupted.
+async function emptyInbox(config, passKey) {
+  if ((await readInbox()).length === 0) return;
+  const items = await openWithInbox(config, passKey);
   await chrome.storage.local.set({ history: sortForStorage(pruneRecent(items)), inbox: [] });
 }
 
 // ---------- Auto-lock ----------
 
-async function scheduleAutoLock() {
+// Null means never.
+async function getNextLockAt() {
   const { autoLockMinutes } = await getSettings();
-  if (!autoLockMinutes) {
-    await chrome.alarms.clear(AUTO_LOCK_ALARM);
-    await chrome.storage.session.remove("lockAt");
-    return;
-  }
-  const lockAt = Date.now() + autoLockMinutes * 60000;
-  await chrome.alarms.create(AUTO_LOCK_ALARM, { when: lockAt }); // replaces the previous one
+  return autoLockMinutes ? Date.now() + autoLockMinutes * 60000 : null;
+}
+
+async function setLockAlarm(lockAt) {
+  if (lockAt) await chrome.alarms.create(AUTO_LOCK_ALARM, { when: lockAt }); // replaces the previous one
+  else await chrome.alarms.clear(AUTO_LOCK_ALARM);
+}
+
+async function scheduleAutoLock() {
+  const lockAt = await getNextLockAt();
+  await setLockAlarm(lockAt);
   await chrome.storage.session.set({ lockAt });
 }
 
@@ -451,7 +489,8 @@ async function attemptPassphrase(passphrase, config) {
   const key = await verifyPassphrase(passphrase, config);
 
   if (key) {
-    await saveUnlockState({ failedAttempts: 0, lockoutUntil: null });
+    // A full disk is no reason to keep someone with the right passphrase out.
+    await saveUnlockState({ failedAttempts: 0, lockoutUntil: null }).catch(() => {});
     return { key, lockedUntil: null };
   }
 
@@ -482,8 +521,7 @@ async function setupPassphrase(passphrase, allowRecentWithoutPassphrase) {
     config,
     unlockState: { failedAttempts: 0, lockoutUntil: null },
   });
-  await cacheSessionKey(key, config);
-  await scheduleAutoLock();
+  await startSession(key, config);
   return { ok: true };
 }
 
@@ -502,7 +540,7 @@ async function moveVaultToNewKey(config, oldKey, passphrase) {
   const newConfig = { ...config, ...fields };
   await chrome.storage.local.set({ config: newConfig, history: sortForStorage(history) });
   if (!config.allowRecentWithoutPassphrase) await chrome.storage.local.remove("recentKeyJwk");
-  await cacheSessionKey(key, newConfig);
+  await startSession(key, newConfig);
 }
 
 async function unlockWithPassphrase(passphrase) {
@@ -512,8 +550,7 @@ async function unlockWithPassphrase(passphrase) {
   const { key, lockedUntil } = await attemptPassphrase(passphrase, config);
   if (!key) return { ok: false, lockedUntil };
 
-  await cacheSessionKey(key, config);
-  await scheduleAutoLock();
+  await startSession(key, config);
 
   try {
     await emptyInbox(config, key);
@@ -539,7 +576,6 @@ async function rotatePassphrase(oldPassphrase, newPassphrase) {
   if (!oldKey) return { ok: false, reason: "wrong-passphrase", lockedUntil };
 
   await moveVaultToNewKey(config, oldKey, newPassphrase);
-  await scheduleAutoLock();
   return { ok: true };
 }
 
@@ -636,7 +672,7 @@ function parseSite(input) {
   try {
     const address = String(input).trim();
     const url = new URL(address.includes("://") ? address : `https://${address}`);
-    const site = url.hostname.replace(/^(\*|www)\./, "");
+    const site = url.hostname.replace(/^(\*|www)\.|\.$/g, ""); // "bank.nl." is bank.nl too
     // Chrome escapes characters that don't belong in a name instead of refusing them.
     return /^[a-z0-9._-]+$|^\[[0-9a-f:.]+\]$/.test(site) ? site : null;
   } catch (e) {
@@ -679,8 +715,14 @@ chrome.runtime.onInstalled.addListener(() => enqueue(refreshBadge));
 
 // ---------- Clip storage ----------
 
+// The last copy that was new. One click lets a page copy as often as it likes for
+// a few seconds, which could push everything else out of Recent. So a copy that
+// comes right after another one from the same tab takes its place.
+let lastCopy = null; // { id, tab, at }
+
 // `sites` is where it was copied: the page, and the frame inside it if any.
-async function addClip(rawText, sites = []) {
+// `tab` and `at` say which tab it came from, and when.
+async function addClip(rawText, { sites = [], tab, at } = {}) {
   if (typeof rawText !== "string" || !rawText.trim()) return { ok: false };
   const config = await getConfig();
   if (!config) return { ok: false };
@@ -691,16 +733,23 @@ async function addClip(rawText, sites = []) {
   const envelope = { text, ts: Date.now(), starred: false, folder: null };
   if (rawText.length > MAX_CLIP_CHARS) envelope.truncated = true;
 
-  const { passKey, recentKey } = await getActiveKeys(config);
-  if (passKey) await scheduleAutoLock();
+  const isBurst = tab !== undefined && lastCopy?.tab === tab && Math.abs(at - lastCopy.at) < BURST_MS;
+  const replacedId = isBurst ? lastCopy.id : null;
 
+  const { passKey, recentKey } = await getActiveKeys(config);
   const writeKey = recentKey || passKey; // fixed by the setting, not by current lock state
   if (writeKey) {
     const items = await openHistory(await readHistory(), [recentKey, passKey]);
     const updated = await withCopy(items, envelope, writeKey);
-    if (updated !== items) await writeHistory(pruneRecent(updated));
+    if (updated === items) return { ok: true };
+    const kept = updated.filter((item) => !(isRecent(item) && item.entry.id === replacedId));
+    await writeHistory(pruneRecent(kept));
+    // One that moved up was there before the page got to it, so nothing may replace it.
+    const isNew = updated.length > items.length;
+    lastCopy = isNew ? { id: updated.at(-1).entry.id, tab, at } : null;
+    if (passKey) await scheduleAutoLock();
   } else if (config.inboxPublicKey) {
-    await addToInbox(envelope, config);
+    lastCopy = { id: await addToInbox(envelope, config, replacedId), tab, at };
   } else {
     return { ok: false }; // a vault from an older version that hasn't been unlocked since
   }
@@ -712,8 +761,11 @@ async function decryptAll() {
   if (!config) return { history: [] };
 
   const { passKey, recentKey } = await getActiveKeys(config);
-  if (passKey) await scheduleAutoLock();
   if (!passKey && !recentKey) return { history: [] };
+  if (passKey) {
+    await scheduleAutoLock();
+    await emptyInbox(config, passKey).catch(() => {}); // stays where it is, and the rest can still be read
+  }
 
   const items = await openHistory(await readHistory(), [passKey, recentKey]);
   return {
@@ -742,6 +794,7 @@ async function saveItem({ id, text, folder, label, hidden }) {
 
   let item = items.find((i) => i.entry.id === id);
   if (id && !item?.envelope) return { ok: false, reason: "not-found" };
+  if (text?.length > MAX_CLIP_CHARS) return { ok: false, reason: "too-long", limit: MAX_CLIP_CHARS };
   if (!item?.envelope.starred && items.filter(isSaved).length >= SAVED_LIMIT) {
     return { ok: false, reason: "saved-full", limit: SAVED_LIMIT };
   }
@@ -752,7 +805,7 @@ async function saveItem({ id, text, folder, label, hidden }) {
 
   const { envelope } = item;
   if (typeof text === "string" && text !== envelope.text) {
-    envelope.text = text.slice(0, MAX_CLIP_CHARS);
+    envelope.text = text;
     delete envelope.truncated;
   }
   if (!envelope.text.trim()) return { ok: false, reason: "empty" };
@@ -825,7 +878,8 @@ async function restoreItem(entry) {
 async function clearRecent() {
   const vault = await openForEditing();
   if (!vault) return { ok: false, reason: "needs-unlock" };
-  await writeHistory(vault.items.filter((item) => !isRecent(item)).map((item) => item.entry));
+  const kept = vault.items.filter((item) => !isRecent(item)).map((item) => item.entry);
+  await chrome.storage.local.set({ history: sortForStorage(kept), inbox: [] });
   await refreshBadge();
   return { ok: true };
 }
@@ -844,8 +898,9 @@ async function exportBackup() {
 
   // Recent goes into the file under the passphrase key too, whatever the
   // setting says, so the file is useless without the passphrase.
-  const history = await rekeyHistory(await readHistory(), [passKey, recentKey], passKey, null);
-  // The inbox is empty while unlocked, so its keys have no business in the file.
+  const entries = pruneRecent(await openWithInbox(config, passKey));
+  const history = await rekeyHistory(entries, [passKey, recentKey], passKey, null);
+  // What was in the inbox is part of Recent now, so its keys have no business in the file.
   const { inboxPublicKey, inboxPrivateKey, ...portable } = config;
   return {
     ok: true,
@@ -946,17 +1001,21 @@ async function importBackup({ backup, mode, backupPassphrase, currentPassphrase 
 
   if (!replacing) return { ...(await mergeItems(readable, config, currentKey)), unreadable };
 
+  // The vault is replaced, but settings stay as they are. That goes for this one
+  // too, or restoring an old file could quietly put a Recent key back on the disk.
+  const allowRecentWithoutPassphrase = !!(config || parsed.config).allowRecentWithoutPassphrase;
   // The file may have been lying around for a while with its Recent key in it,
   // so don't adopt that key, make a new one.
-  const fresh = parsed.config.allowRecentWithoutPassphrase ? await generateRecentKey() : null;
+  const fresh = allowRecentWithoutPassphrase ? await generateRecentKey() : null;
   const history = await rekeyHistory(
     readable.map((item) => item.entry),
     [backupKey, backupRecentKey],
     backupKey,
     fresh?.key
   );
+  const inboxKeys = await createInboxKeys(backupKey);
   const changes = {
-    config: { ...parsed.config, ...(await createInboxKeys(backupKey)) },
+    config: { ...parsed.config, allowRecentWithoutPassphrase, ...inboxKeys },
     history: sortForStorage(history),
     inbox: [],
     unlockState: { failedAttempts: 0, lockoutUntil: null },
@@ -964,12 +1023,12 @@ async function importBackup({ backup, mode, backupPassphrase, currentPassphrase 
   if (fresh) changes.recentKeyJwk = fresh.jwk;
   await chrome.storage.local.set(changes);
   if (!fresh) await chrome.storage.local.remove("recentKeyJwk");
-  await cacheSessionKey(backupKey, parsed.config);
-  await scheduleAutoLock();
+  await startSession(backupKey, parsed.config);
   return { ok: true, added: history.length, unreadable };
 }
 
-// Adds what the vault doesn't have yet, re-encrypted under its own keys.
+// Adds what the vault doesn't have yet, re-encrypted under its own keys. Only as
+// far as there is room, so it never costs anything that was already there.
 async function mergeItems(incoming, config, passKey) {
   const recentKey = config.allowRecentWithoutPassphrase ? await getOrCreateRecentKey() : null;
   const items = await openHistory(await readHistory(), [passKey, recentKey]);
@@ -977,31 +1036,35 @@ async function mergeItems(incoming, config, passKey) {
 
   const knownSaved = new Set(items.filter(isSaved).map((item) => savedKey(item.envelope)));
   const knownTexts = new Set(items.filter((i) => i.envelope).map((item) => item.envelope.text));
-  let savedCount = items.filter(isSaved).length;
-  let overLimit = 0;
-  const addedIds = new Set();
+  let savedRoom = SAVED_LIMIT - items.filter(isSaved).length;
+  let recentRoom = RECENT_LIMIT - items.filter(isRecent).length;
+  const added = [];
+  let savedOverLimit = 0;
+  let recentOverLimit = 0;
 
-  // Saved first, so something both starred and recent in the file isn't added twice.
-  for (const { envelope } of [...incoming.filter(isSaved), ...incoming.filter(isRecent)]) {
-    if (envelope.starred ? knownSaved.has(savedKey(envelope)) : knownTexts.has(envelope.text)) continue;
-    if (envelope.starred && savedCount >= SAVED_LIMIT) {
-      overLimit++;
+  // Saved first, so something both starred and recent in the file isn't added
+  // twice. Then the newest, since those matter most if not everything fits.
+  const recent = incoming.filter(isRecent).sort((a, b) => b.envelope.ts - a.envelope.ts);
+  for (const { envelope } of [...incoming.filter(isSaved), ...recent]) {
+    const { starred, text } = envelope;
+    if (starred ? knownSaved.has(savedKey(envelope)) : knownTexts.has(text)) continue;
+    if ((starred ? savedRoom : recentRoom) <= 0) {
+      if (starred) savedOverLimit++;
+      else recentOverLimit++;
       continue;
     }
-    const target = envelope.starred ? passKey : recentKey || passKey;
-    const entry = await sealEntry(envelope, target, crypto.randomUUID());
-    items.push({ entry, envelope });
-    addedIds.add(entry.id);
-    knownTexts.add(envelope.text);
-    if (envelope.starred) {
+    added.push(await sealEntry(envelope, starred ? passKey : recentKey || passKey, crypto.randomUUID()));
+    knownTexts.add(text);
+    if (starred) {
       knownSaved.add(savedKey(envelope));
-      savedCount++;
+      savedRoom--;
+    } else {
+      recentRoom--;
     }
   }
 
-  const history = pruneRecent(items);
-  await writeHistory(history);
-  return { ok: true, added: history.filter((entry) => addedIds.has(entry.id)).length, overLimit };
+  await writeHistory([...items.map((item) => item.entry), ...added]);
+  return { ok: true, added: added.length, savedOverLimit, recentOverLimit };
 }
 
 // ---------- Message router ----------
@@ -1009,7 +1072,8 @@ async function mergeItems(incoming, config, passKey) {
 // A content script runs inside the web page's process, so a compromised page
 // could send anything a content script can. All it may do is hand in a copy.
 const CONTENT_SCRIPT_HANDLERS = {
-  CLIP_COPY: (msg, sender) => addClip(msg.text, [sender.origin, msg.page]),
+  CLIP_COPY: (msg, sender, at) =>
+    addClip(msg.text, { sites: [sender.origin, msg.page], tab: sender.tab?.id, at }),
 };
 
 const POPUP_HANDLERS = {
@@ -1046,7 +1110,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   const handlers = fromPopup ? POPUP_HANDLERS : CONTENT_SCRIPT_HANDLERS;
   if (!Object.hasOwn(handlers, msg?.type)) return false;
 
-  enqueue(() => handlers[msg.type](msg, sender)).then(sendResponse, async (error) => {
+  const at = Date.now(); // not when its turn comes, which can be a while later
+  enqueue(() => handlers[msg.type](msg, sender, at)).then(sendResponse, async (error) => {
     const full = /quota/i.test(error?.message);
     if (full && msg.type === "CLIP_COPY") await showFullBadge();
     sendResponse({ ok: false, reason: full ? "storage-full" : "error" });

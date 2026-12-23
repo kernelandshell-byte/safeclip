@@ -7,9 +7,10 @@ const els = Object.fromEntries([...document.querySelectorAll("[id]")].map((el) =
 const MIN_PASSPHRASE_CHARS = 8;
 const MAX_BACKUP_BYTES = 40 * 1024 * 1024;
 const DEFAULT_FOLDER = "General";
+const EXTEND_EVERY_MS = 10 * 1000;
 
 let status = {}; // the last answer to GET_STATUS
-let page = null; // the site the popup was opened on, null if SafeClip can't hear it
+let page; // the site the popup was opened on, null if SafeClip can't hear it, undefined until known
 let allItems = [];
 let activeTab = "recent";
 let openItems = new Set(); // ids shown in full
@@ -20,6 +21,8 @@ let pendingImport = null;
 let pendingAction = null; // what to carry on with after unlocking
 let countdownInterval = null;
 let toastTimer = null;
+let changing = false; // a change to an item is on its way
+let lastExtended = 0;
 
 async function send(msg) {
   try {
@@ -37,6 +40,8 @@ function describeFailure(res) {
       return `Saved is full (${res.limit} items). Delete something there first.`;
     case "storage-full":
       return "Storage is full. Delete some items and try again.";
+    case "too-long":
+      return `That's too long. A clip can hold ${res.limit.toLocaleString()} characters.`;
     case "empty":
       return "There is no text in it yet.";
     case "not-a-site":
@@ -118,9 +123,12 @@ function showToast(text, action) {
   toastTimer = setTimeout(hideToast, action ? 6000 : 2500);
 }
 
+// Undo holds on to the item, and the text can name a folder, so drop both.
 function hideToast() {
   clearTimeout(toastTimer);
   els.toast.classList.add("hidden");
+  els.toastText.textContent = "";
+  els.toastAction.onclick = null;
 }
 
 function make(tag, className, text) {
@@ -215,7 +223,7 @@ async function findPage() {
   try {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
     const answer = await chrome.tabs.sendMessage(tab.id, { type: "GET_PAGE" }, { frameId: 0 });
-    return new URL(answer.page).hostname.replace(/^www\./, "");
+    return new URL(answer.page).hostname.replace(/^www\.|\.$/g, "");
   } catch (e) {
     return null;
   }
@@ -335,6 +343,7 @@ onSubmit(els.unlockForm, async (button) => {
 
   els.unlockPass.value = "";
   if (res.lockedUntil) showLockout(els.unlockError, button, res.lockedUntil);
+  else if (res.reason) showError(els.unlockError, describeFailure(res)); // says nothing about the passphrase
   else showError(els.unlockError, "That passphrase didn't work.");
   els.unlockPass.focus();
 });
@@ -392,14 +401,33 @@ function startCountdown(lockAt) {
   tick();
 }
 
-// The deadline moves with activity, so follow it instead of assuming it stays put.
+// Follows what happens elsewhere: the deadline moving with activity, or the vault
+// being locked, by the background script or by SafeClip open in another tab.
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area !== "session" || !changes.lockAt || status.state !== "ready") return;
-  if (changes.lockAt.newValue) startCountdown(changes.lockAt.newValue);
-  else init();
+  if (area !== "session" || status.state !== "ready") return;
+  if (changes.activeKeySalt && !changes.activeKeySalt.newValue) init();
+  else if (changes.lockAt?.newValue) startCountdown(changes.lockAt.newValue);
+  else if (changes.lockAt) stopCountdown(); // set to never
 });
 
-els.extendBtn.addEventListener("click", () => send({ type: "EXTEND_SESSION" }));
+function extendSession() {
+  lastExtended = Date.now();
+  return send({ type: "EXTEND_SESSION" });
+}
+
+els.extendBtn.addEventListener("click", extendSession);
+
+// Typing and clicking in here is activity too. Without this, a long note could be
+// locked away, and lost, halfway through a sentence.
+for (const type of ["keydown", "pointerdown"]) {
+  document.addEventListener(
+    type,
+    () => {
+      if (status.state === "ready" && Date.now() - lastExtended >= EXTEND_EVERY_MS) extendSession();
+    },
+    true
+  );
+}
 
 // ---- Recording: pausing, and sites to leave alone ----
 
@@ -508,6 +536,7 @@ els.autoLockSelect.addEventListener("change", async () => {
 });
 
 els.allowRecentToggle.addEventListener("change", async () => {
+  hideToast(); // an Undo in it holds an entry under the key this is about to replace
   els.allowRecentToggle.disabled = true;
   const res = await send({
     type: "SET_ALLOW_RECENT_WITHOUT_PASSPHRASE",
@@ -770,6 +799,7 @@ els.list.addEventListener("click", (e) => {
   const item = allItems.find((i) => i.id === li?.dataset.id);
   if (!item) return;
   if (action === "expand") toggleItem(item);
+  else if (action && e.detail > 1) return; // a double click, and by now this can be the next item
   else if (action === "edit") openSaveDialog(item);
   else if (action === "star") star(item);
   else if (action === "delete") deleteItem(item);
@@ -807,13 +837,20 @@ async function copyItem(item, li, close) {
   if (close) setTimeout(() => window.close(), 250);
 }
 
-// Sends a change and shows its result, whether it worked or not.
+// Sends a change and shows its result, whether it worked or not. One at a time,
+// since the list may look different afterwards.
 async function changeItem(msg, toast, undo) {
-  const res = await send(msg);
-  await loadHistory();
+  if (changing) return;
+  changing = true;
+  let res;
+  try {
+    res = await send(msg);
+    await loadHistory();
+  } finally {
+    changing = false;
+  }
   if (res.ok) showToast(toast, undo && { label: "Undo", run: () => undo(res) });
   else showToast(describeFailure(res));
-  return res;
 }
 
 function star(item) {
@@ -845,6 +882,10 @@ function listStops() {
 }
 
 els["view-main"].addEventListener("keydown", (e) => {
+  if (e.isComposing) return; // Enter and the arrows are choosing a character
+  // Holding one of these down would go through the whole list.
+  if (e.repeat && (e.key === "Delete" || e.key === "Enter")) return e.preventDefault();
+
   const inSearch = e.target === els.search;
   if (inSearch && e.key === "Enter") {
     els.list.querySelector(".clip__copy")?.click(); // the top result
@@ -1087,14 +1128,28 @@ onSubmit(els.importForm, async (button) => {
   }
 });
 
-function describeImport({ added, overLimit, unreadable }) {
-  const parts = [added === 0 ? "Nothing new to add" : `Imported ${plural(added, "item", "items")}`];
-  if (overLimit) parts.push(`${overLimit} left out because Saved is full`);
+function describeImport({ added, savedOverLimit, recentOverLimit, unreadable }) {
+  const leftOut = savedOverLimit || recentOverLimit;
+  const nothing = leftOut ? "Nothing added" : "Nothing new to add";
+  const parts = [added === 0 ? nothing : `Imported ${plural(added, "item", "items")}`];
+  if (savedOverLimit) parts.push(`${savedOverLimit} left out because Saved is full`);
+  if (recentOverLimit) parts.push(`${recentOverLimit} left out because Recent is full`);
   if (unreadable) parts.push(`${unreadable} couldn't be read`);
   return parts.join(", ") + ".";
 }
 
-findPage().then((site) => {
-  page = site;
-  init();
-});
+// Usually the page answers right away. A busy one can take forever, so don't keep
+// the clips waiting for it.
+async function start() {
+  const found = findPage().then((site) => {
+    page = site;
+  });
+  await Promise.race([found, new Promise((resolve) => setTimeout(resolve, 150))]);
+  const late = page === undefined;
+  await init();
+  if (!late) return;
+  await found;
+  await refreshStatus();
+}
+
+start();

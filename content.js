@@ -52,6 +52,7 @@
   });
 
   let clip = { text: "" };
+  let timer = null;
 
   for (const type of ["copy", "cut"]) {
     // First in line, before the page can stop the event from getting here.
@@ -63,9 +64,11 @@
         const active = target?.nodeType === Node.ELEMENT_NODE ? target : document.activeElement;
         // Cutting from text that can't be edited doesn't do anything.
         const works = type === "copy" || isEditable(active);
-        const current = { text: works ? getSelectedText(active) : "" };
-        clip = current;
-        setTimeout(() => sendClip(current.text));
+        clip = { text: works ? getSelectedText(active) : "" };
+        // A page can set off a whole series at once. Only the last one counts,
+        // since that is what ends up on the clipboard.
+        clearTimeout(timer);
+        timer = setTimeout(() => sendClip(clip.text));
       },
       true
     );
