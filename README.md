@@ -32,12 +32,25 @@ were already open need a reload before SafeClip can hear copies made in them.
 ## Using it
 
 - Click a clip to copy it back. Star it to keep it, in a folder of your choice.
-- `Alt+Shift+V` opens SafeClip. Change that at `chrome://extensions/shortcuts`.
-- Just start typing to search. Enter copies the top result, the arrow keys walk
-  the list, Delete removes the selected clip.
-- Pause stops recording until you resume. The toolbar icon shows "off" meanwhile.
+- The plus writes a new clip, which is also the way to keep text from outside
+  Chrome. Saved clips can be edited, given a label, or shown as dots.
+- The bottom left corner says whether SafeClip hears the page you are on. Click it
+  to pause for an hour, to pause until you resume, or to never record on that
+  site. The toolbar icon shows "off" while paused.
 
-Recent holds the last 30 clips. Saved holds up to 300, and nothing there is ever
+From the keyboard, the quickest way to paste something older is `Alt+Shift+V`,
+type a few letters, `Enter`, `Ctrl+V`. Enter copies the top result and closes the
+popup, so you are right back where you were.
+
+| Key | Does |
+|---|---|
+| `Alt+Shift+V` | Opens SafeClip. Change it at `chrome://extensions/shortcuts`. |
+| `Up` `Down` | Walk the list |
+| `Right` `Left` | Show a clip in full or not, open or close a folder |
+| `Enter` | Copy and close |
+| `Delete` | Delete, with a moment to undo |
+
+Recent holds the last 100 clips. Saved holds up to 300, and nothing there is ever
 removed to make room.
 
 ## How it works
@@ -51,10 +64,10 @@ Three files do the work:
 | `popup.js` | The interface. Asks the background script for decrypted data, never handles keys itself. |
 
 Content scripts run inside the web page's process, so they are not trusted. The
-background script accepts exactly one message from them, "this text was copied",
-and Chrome is told to keep them away from the extension's storage.
+background script accepts exactly one message from them, "this text was copied on
+this site", and Chrome is told to keep them away from the extension's storage.
 
-### Two keys, two different promises
+### The keys, and what each one promises
 
 **The passphrase key** is derived from what you type using PBKDF2 with 600,000
 iterations and a random salt. Vaults made with 1.0.x used 300,000 and are
@@ -75,6 +88,14 @@ The practical result: turn the toggle on and your recent scratchpad stays
 visible across restarts without a prompt, while starring something or opening
 Saved still asks for the passphrase right there.
 
+**The inbox key pair** is what lets SafeClip keep recording while it is locked. It
+can't use the passphrase key then, because it doesn't have it. So every vault has
+a P-256 key pair: the public half is stored in the open and can only seal, the
+private half is stored encrypted under your passphrase key and is the only thing
+that can open. Each copy made while locked is sealed with a fresh throwaway key
+(ECDH, HKDF, AES-256-GCM), and moved into Recent the moment you unlock. Until then
+nobody can read it, SafeClip included.
+
 ### What an attacker with disk access sees
 
 Every stored item is `{ id, iv, data }`. The `id` is a random UUID carrying no
@@ -84,8 +105,12 @@ and stored in random order. Without the passphrase, someone with your Chrome
 profile on disk learns how many blobs exist and roughly how big each one is. Not
 your folder names, not when you copied things, not what is starred.
 
+Copies made while locked are the exception to the random order. SafeClip can't
+look inside them to see which is oldest, so they are kept in the order they came.
+
 Your settings (the auto lock time, whether SafeClip is paused, whether Recent
-needs a passphrase) and the count of failed unlock attempts are not encrypted.
+needs a passphrase, the sites you chose to never record on) and the count of
+failed unlock attempts are not encrypted.
 If you let Recent open without a passphrase, its key is on that disk too, so
 Recent is readable to them.
 
@@ -106,8 +131,9 @@ minutes or never. Alarms don't run while the computer sleeps, so the deadline is
 checked again every time the key is needed. Activity pushes the deadline out.
 While the popup is open you get a live countdown and an Extend button.
 
-While SafeClip is locked, copies are not recorded, unless you let Recent open
-without a passphrase.
+Locking doesn't stop the recording. Copies made while locked are sealed as
+described above, and the unlock screen tells you how many are waiting. If you
+don't want something recorded, pause instead.
 
 There is no way to recover a forgotten passphrase. You can erase everything from
 the unlock screen and start over, or restore a backup if you know its passphrase.

@@ -11,14 +11,16 @@ computer.
 
 ## What SafeClip stores
 
-SafeClip stores the text you copy or cut on web pages, along with its timestamp,
-whether you starred it, and which folder you filed it in. All of this is
-encrypted with AES-256-GCM before being written to disk, using a key derived
+SafeClip stores the text you copy or cut on web pages and the text you type into
+it yourself, along with its timestamp, whether you starred it, and the folder and
+label you gave it. It keeps doing so while it is locked, unless you pause it. All
+of this is encrypted with AES-256-GCM before being written to disk, using a key derived
 from a passphrase you choose. If you choose to view Recent without entering your
 passphrase, those items are encrypted with a key stored on your device instead.
 
 Your settings and the number of failed unlock attempts are stored unencrypted.
-They contain nothing you copied.
+They contain nothing you copied, but they do include the list of sites you told
+SafeClip to never record on.
 
 This data is written to Chrome's local extension storage on your own device.
 It is not synced to a Google account, not uploaded anywhere, and not readable
@@ -31,7 +33,9 @@ by the developer or anyone else.
   tells Chrome to block any from its popup and background script.
 - It does not read page content. The content script listens for the copy and cut
   events and reads only the text you copied or cut. Password fields are skipped.
-- It does not track browsing history, visited URLs, or page contents.
+- It does not track browsing history, visited URLs, or page contents. A copy is
+  checked against the sites you chose to never record on, and while the popup is
+  open it shows the name of the site you are on. Neither is stored.
 - It does not use cookies, fingerprinting, or identifiers of any kind.
 - It does not share data with third parties, because it has no data to share
   and no way to send it.
@@ -39,8 +43,8 @@ by the developer or anyone else.
 ## Deleting your data
 
 Deleting individual clips, erasing everything from the settings, or removing the
-extension from Chrome removes the stored data from your device. Since nothing was ever
-transmitted, there is no copy anywhere else to request deletion of.
+extension from Chrome removes the stored data from your device. Since nothing was
+ever transmitted, there is no copy anywhere else to request deletion of.
 
 ## Backup files
 
