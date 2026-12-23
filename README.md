@@ -51,7 +51,8 @@ popup, so you are right back where you were.
 | `Delete` | Delete, with a moment to undo |
 
 Recent holds the last 100 clips. Saved holds up to 300, and nothing there is ever
-removed to make room.
+removed to make room. A clip can be 20,000 characters long. A longer copy is cut
+there and marked "cut short".
 
 ## How it works
 
@@ -66,6 +67,10 @@ Three files do the work:
 Content scripts run inside the web page's process, so they are not trusted. The
 background script accepts exactly one message from them, "this text was copied on
 this site", and Chrome is told to keep them away from the extension's storage.
+
+A single click lets a page copy as often as it likes for a few seconds, which
+could push everything else out of Recent. So when copies from one tab follow each
+other within half a second, only the last one is kept.
 
 ### The keys, and what each one promises
 
@@ -128,8 +133,9 @@ replacing the vault, since all of those are ways of guessing a passphrase.
 Auto lock runs on `chrome.alarms`, so it fires on schedule even when the popup
 is closed and the service worker has gone to sleep. Pick 1, 5, 15, 30, 60
 minutes or never. Alarms don't run while the computer sleeps, so the deadline is
-checked again every time the key is needed. Activity pushes the deadline out.
-While the popup is open you get a live countdown and an Extend button.
+checked again every time the key is needed. Copying something new and using the
+popup push the deadline out. While the popup is open you get a live countdown and
+an Extend button.
 
 Locking doesn't stop the recording. Copies made while locked are sealed as
 described above, and the unlock screen tells you how many are waiting. If you
@@ -156,8 +162,10 @@ Recent included, is encrypted under your passphrase, whatever your settings are.
 Import can do two things with such a file:
 
 - **Add to my vault** decrypts the backup, skips what you already have, and
-  encrypts the rest under your own key.
+  encrypts the rest under your own key. Nothing you have makes way for it. If
+  there isn't room for everything, SafeClip says how much was left out.
 - **Replace my vault** deletes what you have and puts the backup in its place.
+  Your settings stay as they are.
 
 Both need the backup's passphrase, unless it is the one you use now. It is
 checked before anything changes, so you can't end up with a vault you are unable
