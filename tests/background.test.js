@@ -1,0 +1,465 @@
+// Runs the real background.js against an in-memory stand-in for Chrome's APIs.
+// No dependencies: node --test tests/*.test.js
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+
+const SOURCE = fs.readFileSync(path.join(__dirname, "..", "background.js"), "utf8");
+const ORIGIN = "chrome-extension://safeclip";
+const POPUP = { id: "safeclip", origin: ORIGIN };
+const PAGE = { id: "safeclip", origin: "https://example.com", tab: { id: 1 } };
+const PASS = "correct horse battery";
+
+function createArea(initial = {}) {
+  let data = structuredClone(initial);
+  const area = {
+    quota: Infinity,
+    writes: [],
+    dump: () => structuredClone(data),
+    async get(keys) {
+      const wanted = keys === null ? Object.keys(data) : [keys].flat();
+      return structuredClone(Object.fromEntries(wanted.filter((k) => k in data).map((k) => [k, data[k]])));
+    },
+    async set(changes) {
+      const next = { ...data, ...JSON.parse(JSON.stringify(changes)) };
+      if (JSON.stringify(next).length > area.quota) throw new Error("Resource::kQuotaBytes quota exceeded");
+      area.writes.push(Object.keys(changes));
+      data = next;
+    },
+    async remove(keys) {
+      for (const key of [keys].flat()) delete data[key];
+    },
+    async clear() {
+      data = {};
+    },
+  };
+  return area;
+}
+
+function startSafeClip(stored) {
+  const clock = { offset: 0 };
+  const listeners = {};
+  const on = (name) => ({ addListener: (fn) => (listeners[name] = fn) });
+  const badge = {};
+  const local = createArea(stored);
+  const session = createArea();
+  const chrome = {
+    storage: { local, session },
+    alarms: { onAlarm: on("alarm"), create: async () => {}, clear: async () => {} },
+    action: {
+      setBadgeText: async ({ text }) => (badge.text = text),
+      setBadgeBackgroundColor: async () => {},
+      setTitle: async () => {},
+    },
+    runtime: {
+      id: "safeclip",
+      onMessage: on("message"),
+      onStartup: on("startup"),
+      onInstalled: on("installed"),
+    },
+  };
+  class FakeDate extends Date {
+    static now() {
+      return Date.now() + clock.offset;
+    }
+  }
+  const context = { chrome, crypto, TextEncoder, TextDecoder, btoa, atob, Date: FakeDate, console };
+  context.self = { location: { origin: ORIGIN } };
+  vm.runInNewContext(SOURCE, context);
+
+  const send = (msg, sender = POPUP) =>
+    new Promise((resolve) => {
+      const answers = listeners.message(msg, sender, (res) => resolve(structuredClone(res)));
+      if (!answers) resolve(undefined);
+    });
+  const app = {
+    clock,
+    badge,
+    local,
+    session,
+    send,
+    copy: (text) => send({ type: "CLIP_COPY", text }, PAGE),
+    setup: (allowRecent = false) =>
+      send({ type: "SETUP_PASSPHRASE", passphrase: PASS, allowRecentWithoutPassphrase: allowRecent }),
+    unlock: (passphrase = PASS) => send({ type: "UNLOCK", passphrase }),
+    lock: () => send({ type: "LOCK_NOW" }),
+    ringAlarm: () => listeners.alarm({ name: "safeclip-auto-lock" }),
+    items: async () => (await send({ type: "DECRYPT_ALL" })).history.sort((a, b) => b.ts - a.ts),
+    texts: async () => (await app.items()).map((item) => item.text),
+    find: async (text) => (await app.items()).find((item) => item.text === text),
+    star: async (text, folder = "Work") =>
+      send({ type: "SET_ITEM_META", id: (await app.find(text)).id, starred: true, folder }),
+    // Each copy gets its own timestamp, the way real ones do.
+    copyAll: async (texts) => {
+      for (const text of texts) {
+        clock.offset += 10;
+        await app.copy(text);
+      }
+    },
+  };
+  return app;
+}
+
+const numbered = (prefix, count) => Array.from({ length: count }, (_, i) => `${prefix} ${i}`);
+
+// ---------- Fixtures in the exact format 1.0.1 wrote ----------
+
+const b64 = (buf) => Buffer.from(buf).toString("base64");
+
+async function legacySeal(key, text, aad) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const additionalData = new TextEncoder().encode(aad);
+  const data = await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData }, key, new TextEncoder().encode(text));
+  return { iv: b64(iv), data: b64(data) };
+}
+
+async function legacyVault(allowRecentWithoutPassphrase, savedCount = 1) {
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const base = await crypto.subtle.importKey("raw", new TextEncoder().encode(PASS), "PBKDF2", false, ["deriveKey"]);
+  const aes = { name: "AES-GCM", length: 256 };
+  const passKey = await crypto.subtle.deriveKey(
+    { name: "PBKDF2", salt, iterations: 300000, hash: "SHA-256" }, base, aes, true, ["encrypt", "decrypt"]
+  );
+  const recentKey = await crypto.subtle.generateKey(aes, true, ["encrypt", "decrypt"]);
+  const entry = async (key, envelope) => {
+    const id = crypto.randomUUID();
+    return { id, ...(await legacySeal(key, JSON.stringify(envelope), id)) };
+  };
+  const verify = await legacySeal(passKey, "safeclip-verify-v1", "safeclip-verifier");
+  return {
+    config: { saltB64: b64(salt), verifyIv: verify.iv, verifyData: verify.data, allowRecentWithoutPassphrase },
+    history: [
+      ...(await Promise.all(
+        Array.from({ length: savedCount }, (_, i) =>
+          entry(passKey, { text: i ? `old saved ${i}` : "old saved", ts: 1000 - i, starred: true, folder: "Work" })
+        )
+      )),
+      await entry(recentKey, { text: "old recent", ts: 2000, starred: false, folder: null }),
+    ],
+    recentKeyJwk: await crypto.subtle.exportKey("jwk", recentKey),
+  };
+}
+
+// ---------- Tests ----------
+
+test("copies survive a lock and unlock, exactly as copied", async () => {
+  const app = startSafeClip();
+  await app.setup();
+  await app.copy("  indented code\n    more\n");
+  await app.lock();
+  assert.deepEqual(await app.texts(), []);
+  assert.equal((await app.unlock()).ok, true);
+  assert.deepEqual(await app.texts(), ["  indented code\n    more\n"]);
+});
+
+test("copies arriving at the same time are all kept", async () => {
+  const app = startSafeClip();
+  await app.setup();
+  await Promise.all(numbered("burst", 10).map(app.copy));
+  assert.equal((await app.texts()).length, 10);
+});
+
+test("copying something again moves it to the top instead of adding it twice", async () => {
+  const app = startSafeClip();
+  await app.setup();
+  await app.copyAll(["a", "b", "a"]);
+  assert.deepEqual(await app.texts(), ["a", "b"]);
+});
+
+test("Recent keeps the newest 30 and never pushes out Saved", async () => {
+  const app = startSafeClip();
+  await app.setup();
+  await app.copy("keep me");
+  await app.star("keep me");
+  await app.copyAll(numbered("clip", 35));
+  const texts = await app.texts();
+  assert.equal(texts.length, 31);
+  assert.ok(texts.includes("keep me") && texts.includes("clip 34") && !texts.includes("clip 4"));
+});
+
+test("a clip over the limit is cut and marked as such", async () => {
+  const app = startSafeClip();
+  await app.setup();
+  await app.copyAll(["x".repeat(20000), "y".repeat(20001)]);
+  const [long, exact] = await app.items();
+  assert.deepEqual([long.text.length, long.truncated], [20000, true]);
+  assert.deepEqual([exact.text.length, exact.truncated], [20000, undefined]);
+});
+
+test("a full Saved refuses another item instead of deleting it", async () => {
+  const app = startSafeClip(await legacyVault(false, 299));
+  await app.unlock();
+  await app.copyAll(["number 300", "one too many"]);
+  assert.equal((await app.star("number 300")).ok, true);
+  assert.equal((await app.star("one too many")).reason, "saved-full");
+  assert.equal((await app.find("one too many")).starred, false);
+  assert.equal((await app.items()).filter((item) => item.starred).length, 300);
+});
+
+test("setup can't overwrite an existing vault", async () => {
+  const app = startSafeClip();
+  const [first, second] = await Promise.all([app.setup(), app.setup()]);
+  assert.deepEqual([first.ok, second.reason], [true, "already-set-up"]);
+  await app.copy("still here");
+  await app.lock();
+  await app.unlock();
+  assert.deepEqual(await app.texts(), ["still here"]);
+});
+
+test("a web page can hand in a copy and nothing else", async () => {
+  const app = startSafeClip();
+  await app.setup(true);
+  await app.copy("secret");
+  for (const type of [
+    "GET_STATUS", "DECRYPT_ALL", "EXPORT_BACKUP", "SETUP_PASSPHRASE", "UNLOCK", "LOCK_NOW", "ERASE_EVERYTHING",
+    "CLEAR_RECENT", "DELETE_ITEM", "SET_PAUSED", "IMPORT_BACKUP", "toString", "__proto__",
+  ]) {
+    assert.equal(await app.send({ type }, PAGE), undefined, type);
+  }
+  assert.equal(await app.send({ type: "DECRYPT_ALL" }, { ...POPUP, id: "another-extension" }), undefined);
+  assert.deepEqual(await app.texts(), ["secret"]);
+});
+
+test("wrong passphrases are throttled, also when fired all at once", async () => {
+  const app = startSafeClip();
+  await app.setup();
+  await app.lock();
+  const results = await Promise.all(numbered("wrong guess", 8).map(app.unlock));
+  assert.equal(results.filter((r) => !r.lockedUntil).length, 4);
+  assert.equal(app.local.dump().unlockState.failedAttempts, 5);
+  assert.equal((await app.unlock()).ok, false, "even the right one has to wait");
+  app.clock.offset += 31 * 1000;
+  assert.equal((await app.unlock()).ok, true);
+});
+
+test("the deadline locks the vault even if the alarm never fires", async () => {
+  const app = startSafeClip();
+  await app.setup();
+  await app.copy("a");
+  app.clock.offset += 15 * 60 * 1000 + 1;
+  assert.equal((await app.send({ type: "GET_STATUS" })).state, "needs-unlock");
+  assert.equal(app.session.dump().activeKeyJwk, undefined);
+  assert.equal((await app.send({ type: "EXTEND_SESSION" })).ok, false);
+});
+
+test("the alarm locks the vault, unless activity moved the deadline first", async () => {
+  const app = startSafeClip();
+  await app.setup();
+  app.ringAlarm();
+  assert.equal((await app.send({ type: "GET_STATUS" })).state, "ready");
+  await app.send({ type: "SET_AUTO_LOCK_MINUTES", minutes: 1 });
+  app.clock.offset += 60 * 1000;
+  app.ringAlarm();
+  await app.send({ type: "SET_PAUSED", value: false }); // waits its turn, but never looks at the key
+  assert.equal(app.session.dump().activeKeyJwk, undefined);
+});
+
+test("changing the passphrase keeps everything, with config and items in one write", async () => {
+  const app = startSafeClip();
+  await app.setup(true);
+  await app.copyAll(["recent one", "saved one"]);
+  await app.star("saved one");
+  app.local.writes.length = 0;
+  const [rotated] = await Promise.all([
+    app.send({ type: "ROTATE_PASSPHRASE", oldPassphrase: PASS, newPassphrase: "a brand new one" }),
+    app.copy("copied meanwhile"),
+  ]);
+  assert.equal(rotated.ok, true);
+  assert.ok(app.local.writes.some((keys) => keys.includes("config") && keys.includes("history")));
+  assert.ok(app.local.writes.every((keys) => !keys.includes("config") || keys.includes("history")));
+  await app.lock();
+  assert.equal((await app.unlock()).ok, false);
+  assert.equal((await app.unlock("a brand new one")).ok, true);
+  assert.deepEqual((await app.texts()).sort(), ["copied meanwhile", "recent one", "saved one"]);
+});
+
+test("Recent without a passphrase shows Recent only, and leaves no key behind when turned off", async () => {
+  const app = startSafeClip();
+  await app.setup(true);
+  await app.copyAll(["saved", "recent"]);
+  await app.star("saved");
+  await app.lock();
+  assert.equal((await app.send({ type: "GET_STATUS" })).state, "ready-partial");
+  await app.copy("while locked");
+  assert.deepEqual((await app.texts()).sort(), ["recent", "while locked"]);
+
+  await app.unlock();
+  assert.equal((await app.send({ type: "SET_ALLOW_RECENT_WITHOUT_PASSPHRASE", value: false })).ok, true);
+  assert.equal(app.local.dump().recentKeyJwk, undefined);
+  assert.equal((await app.texts()).length, 3);
+  await app.lock();
+  assert.deepEqual(await app.texts(), []);
+});
+
+test("paused means nothing is recorded", async () => {
+  const app = startSafeClip();
+  await app.setup();
+  await app.send({ type: "SET_PAUSED", value: true });
+  assert.equal(app.badge.text, "off");
+  await app.copy("private");
+  await app.send({ type: "SET_PAUSED", value: false });
+  await app.copy("public");
+  assert.deepEqual(await app.texts(), ["public"]);
+});
+
+test("delete can be undone, clear and erase do what they say", async () => {
+  const app = startSafeClip();
+  await app.setup();
+  await app.copyAll(["a", "b", "c"]);
+  await app.star("a");
+  const { removed } = await app.send({ type: "DELETE_ITEM", id: (await app.find("b")).id });
+  assert.equal((await app.texts()).length, 2);
+  await app.send({ type: "RESTORE_ITEM", entry: removed });
+  assert.equal((await app.texts()).length, 3);
+  await app.send({ type: "CLEAR_RECENT" });
+  assert.deepEqual(await app.texts(), ["a"]);
+  await app.send({ type: "ERASE_EVERYTHING" });
+  assert.deepEqual([app.local.dump(), app.session.dump()], [{}, {}]);
+  assert.equal((await app.send({ type: "GET_STATUS" })).state, "needs-setup");
+});
+
+test("what is on disk gives away neither text, length, nor order", async () => {
+  const app = startSafeClip();
+  await app.setup();
+  await app.copyAll(["1234", "a much longer clip than the first one", ...numbered("n", 12)]);
+  await app.star("1234", "Bank");
+  const { history } = app.local.dump();
+  assert.equal(new Set(history.map((entry) => entry.data.length)).size, 1);
+  assert.deepEqual(history.map((e) => e.id), history.map((e) => e.id).sort());
+  assert.ok(!/1234|Bank|starred/.test(JSON.stringify(history.map((e) => atob(e.data)))));
+});
+
+test("a failed write changes nothing and is reported", async () => {
+  const app = startSafeClip();
+  await app.setup();
+  await app.copy("a");
+  app.local.quota = JSON.stringify(app.local.dump()).length + 100;
+  assert.equal((await app.copy("b")).reason, "storage-full");
+  assert.equal(app.badge.text, "full");
+  assert.deepEqual(await app.texts(), ["a"]);
+});
+
+for (const allowRecent of [true, false]) {
+  test(`a 1.0.1 vault opens and is upgraded on unlock (Recent without passphrase: ${allowRecent})`, async () => {
+    const app = startSafeClip(await legacyVault(allowRecent));
+    assert.equal((await app.unlock()).ok, true);
+    assert.equal(app.local.dump().config.iterations, 600000);
+    assert.equal("recentKeyJwk" in app.local.dump(), allowRecent);
+    assert.deepEqual(await app.texts(), ["old recent", "old saved"]);
+    await app.lock();
+    assert.equal((await app.unlock()).ok, true);
+    assert.deepEqual(await app.texts(), ["old recent", "old saved"]);
+  });
+}
+
+test("an upgrade that can't be written leaves the old vault working", async () => {
+  const vault = await legacyVault(true);
+  const app = startSafeClip(vault);
+  const set = app.local.set;
+  app.local.set = async (changes) => {
+    if (changes.config) throw new Error("quota");
+    return set(changes);
+  };
+  assert.equal((await app.unlock()).ok, true);
+  assert.deepEqual(app.local.dump().config, vault.config);
+  assert.deepEqual(await app.texts(), ["old recent", "old saved"]);
+});
+
+async function backupWith(texts, savedTexts, allowRecent = false) {
+  const app = startSafeClip();
+  await app.send({ type: "SETUP_PASSPHRASE", passphrase: "backup passphrase", allowRecentWithoutPassphrase: allowRecent });
+  await app.copyAll([...texts, ...savedTexts]);
+  for (const text of savedTexts) await app.star(text);
+  return (await app.send({ type: "EXPORT_BACKUP" })).backup;
+}
+
+test("a backup never contains the Recent key, and needs an unlocked vault", async () => {
+  const app = startSafeClip();
+  await app.setup(true);
+  await app.copy("scratch");
+  const { backup } = await app.send({ type: "EXPORT_BACKUP" });
+  assert.ok(!JSON.stringify(backup).includes(app.local.dump().recentKeyJwk.k));
+  await app.lock();
+  assert.equal((await app.send({ type: "EXPORT_BACKUP" })).reason, "needs-unlock");
+});
+
+test("merging adds what is missing and keeps the rest", async () => {
+  const backup = await backupWith(["shared", "theirs"], ["their saved"]);
+  const app = startSafeClip();
+  await app.setup(true);
+  await app.copyAll(["shared", "mine"]);
+  const merge = (backupPassphrase) => app.send({ type: "IMPORT_BACKUP", mode: "merge", backup, backupPassphrase });
+
+  assert.equal((await app.send({ type: "INSPECT_BACKUP", backup })).needsBackupPassphrase, true);
+  assert.equal((await merge("nope nope")).reason, "wrong-backup-passphrase");
+  assert.equal((await merge("backup passphrase")).added, 2);
+  assert.equal((await merge("backup passphrase")).added, 0, "importing twice adds nothing");
+  assert.deepEqual((await app.texts()).sort(), ["mine", "shared", "their saved", "theirs"]);
+  assert.equal((await app.find("their saved")).folder, "Work");
+  await app.lock();
+  assert.deepEqual((await app.texts()).sort(), ["mine", "shared", "theirs"]);
+});
+
+test("merging a backup of this same vault needs no passphrase", async () => {
+  const app = startSafeClip();
+  await app.setup();
+  await app.copyAll(["a", "b"]);
+  const { backup } = await app.send({ type: "EXPORT_BACKUP" });
+  await app.send({ type: "CLEAR_RECENT" });
+  assert.equal((await app.send({ type: "INSPECT_BACKUP", backup })).needsBackupPassphrase, false);
+  assert.equal((await app.send({ type: "IMPORT_BACKUP", mode: "merge", backup })).added, 2);
+});
+
+test("replacing takes both passphrases, and changes nothing if either is wrong", async () => {
+  const backup = await backupWith(["theirs"], ["their saved"], true);
+  const app = startSafeClip();
+  await app.setup();
+  await app.copy("mine");
+  const before = app.local.dump().history;
+  const replace = (currentPassphrase, backupPassphrase) =>
+    app.send({ type: "IMPORT_BACKUP", mode: "replace", backup, currentPassphrase, backupPassphrase });
+
+  assert.equal((await replace("", "backup passphrase")).reason, "passphrase-required");
+  assert.equal((await replace("wrong one", "backup passphrase")).reason, "wrong-passphrase");
+  assert.equal((await replace(PASS, "wrong one")).reason, "wrong-backup-passphrase");
+  assert.deepEqual(app.local.dump().history, before);
+
+  assert.equal((await replace(PASS, "backup passphrase")).ok, true);
+  assert.deepEqual((await app.texts()).sort(), ["their saved", "theirs"]);
+  await app.lock();
+  assert.deepEqual(await app.texts(), ["theirs"]);
+  assert.equal((await app.unlock("backup passphrase")).ok, true);
+});
+
+test("a 1.0.1 backup restores on a fresh install, without reusing its Recent key", async () => {
+  const vault = await legacyVault(true);
+  const backup = { format: "safeclip-backup", version: 3, exportedAt: 1, ...vault };
+  const app = startSafeClip();
+  assert.equal((await app.send({ type: "IMPORT_BACKUP", backup, backupPassphrase: PASS })).added, 2);
+  assert.deepEqual(await app.texts(), ["old recent", "old saved"]);
+  assert.notEqual(app.local.dump().recentKeyJwk.k, vault.recentKeyJwk.k);
+});
+
+test("broken or hostile backup files are refused", async () => {
+  const good = await backupWith(["a"], []);
+  const app = startSafeClip();
+  const broken = {
+    "not a backup": { format: "something else" },
+    "no config": { ...good, config: null },
+    "history isn't a list": { ...good, history: "x" },
+    "weak key": { ...good, config: { ...good.config, iterations: 1 } },
+    "endless key": { ...good, config: { ...good.config, iterations: 1e12 } },
+    "broken salt": { ...good, config: { ...good.config, saltB64: "%%%" } },
+    "short salt": { ...good, config: { ...good.config, saltB64: "AAAA" } },
+  };
+  for (const [name, backup] of Object.entries(broken)) {
+    const res = await app.send({ type: "IMPORT_BACKUP", backup, backupPassphrase: "backup passphrase" });
+    assert.equal(res.reason, "invalid", name);
+  }
+  const junk = { ...good, history: [null, {}, { id: 1 }, { id: "x", iv: "%", data: "%" }, ...good.history] };
+  const res = await app.send({ type: "IMPORT_BACKUP", backup: junk, backupPassphrase: "backup passphrase" });
+  assert.deepEqual([res.ok, res.added, res.unreadable], [true, 1, 1]);
+});
