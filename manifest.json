@@ -1,12 +1,16 @@
 {
   "manifest_version": 3,
   "name": "SafeClip: Encrypted Clipboard History",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "description": "Encrypted clipboard history that never leaves your device. Passphrase protected, auto locking, no account and no server.",
+  "minimum_chrome_version": "105",
   "permissions": [
     "storage",
     "alarms"
   ],
+  "content_security_policy": {
+    "extension_pages": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'"
+  },
   "background": {
     "service_worker": "background.js"
   },
@@ -20,9 +24,18 @@
         "content.js"
       ],
       "run_at": "document_idle",
-      "all_frames": true
+      "all_frames": true,
+      "match_about_blank": true,
+      "match_origin_as_fallback": true
     }
   ],
+  "commands": {
+    "_execute_action": {
+      "suggested_key": {
+        "default": "Alt+Shift+V"
+      }
+    }
+  },
   "action": {
     "default_popup": "popup.html",
     "default_title": "SafeClip",
