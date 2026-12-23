@@ -8,13 +8,14 @@ const MIN_PASSPHRASE_CHARS = 8;
 const MAX_BACKUP_BYTES = 40 * 1024 * 1024;
 const DEFAULT_FOLDER = "General";
 
+let status = {}; // the last answer to GET_STATUS
+let page = null; // the site the popup was opened on, null if SafeClip can't hear it
 let allItems = [];
 let activeTab = "recent";
-let currentState = null;
-let allowRecentWithoutPassphrase = false;
-let paused = false;
-let expandedFolders = new Set();
-let folderTarget = null; // the item the folder picker is open for
+let openItems = new Set(); // ids shown in full
+let closedFolders = new Set();
+let saveTarget = null; // what the save dialog is open for
+let renameTarget = null;
 let pendingImport = null;
 let pendingAction = null; // what to carry on with after unlocking
 let countdownInterval = null;
@@ -36,6 +37,10 @@ function describeFailure(res) {
       return `Saved is full (${res.limit} items). Delete something there first.`;
     case "storage-full":
       return "Storage is full. Delete some items and try again.";
+    case "empty":
+      return "There is no text in it yet.";
+    case "not-a-site":
+      return "That doesn't look like a site. Try something like example.com.";
     default:
       return "Something went wrong. Nothing was changed.";
   }
@@ -47,6 +52,7 @@ function showView(name) {
   els["view-setup"].classList.toggle("hidden", name !== "setup");
   els["view-unlock"].classList.toggle("hidden", name !== "unlock");
   els["view-main"].classList.toggle("hidden", name !== "main");
+  els.statusBar.classList.toggle("hidden", name === "setup");
 }
 
 function showError(el, text) {
@@ -66,18 +72,20 @@ function showLockout(el, button, lockedUntil) {
   button.lockedOut = true;
   const tick = () => {
     const seconds = Math.ceil((lockedUntil - Date.now()) / 1000);
-    if (seconds <= 0) {
-      button.lockedOut = false;
-      button.disabled = false;
-      hideError(el);
-      return;
-    }
+    if (seconds <= 0) return endLockout(el, button);
     button.disabled = true;
     showError(el, `Too many attempts. Try again in ${seconds}s.`);
     el.ariaLive = "off"; // announce it once, not every second
   };
   el.lockoutTimer = setInterval(tick, 1000);
   tick();
+}
+
+function endLockout(el, button) {
+  if (!button.lockedOut) return;
+  button.lockedOut = false;
+  button.disabled = false;
+  hideError(el);
 }
 
 // Runs the handler with the button off, so a double click can't submit twice.
@@ -115,16 +123,6 @@ function hideToast() {
   els.toast.classList.add("hidden");
 }
 
-function icon(name, className = "icon") {
-  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-  const use = document.createElementNS("http://www.w3.org/2000/svg", "use");
-  svg.setAttribute("class", className);
-  svg.setAttribute("aria-hidden", "true");
-  use.setAttribute("href", `#icon-${name}`);
-  svg.append(use);
-  return svg;
-}
-
 function make(tag, className, text) {
   const el = document.createElement(tag);
   el.className = className;
@@ -133,13 +131,17 @@ function make(tag, className, text) {
   return el;
 }
 
+function plural(count, one, many) {
+  return `${count} ${count === 1 ? one : many}`;
+}
+
 // ---- Dialogs ----
 
 for (const dialog of document.querySelectorAll("dialog")) {
   // This fires a moment after closing, when another dialog may already be open,
   // so only touch its own fields.
   dialog.addEventListener("close", () => clearPassphrases(dialog));
-  dialog.querySelector("[data-close]")?.addEventListener("click", () => dialog.close());
+  dialog.querySelector("[data-close]").addEventListener("click", () => dialog.close());
 }
 
 function closeDialogs() {
@@ -190,62 +192,91 @@ function checkNewPassphrase(first, second) {
 
 // ---- State ----
 
-function updateHeaderControls() {
-  const ready = currentState === "ready";
-  els.lockBtn.classList.toggle("hidden", !ready);
-  els.settingsBtn.classList.toggle("hidden", !ready);
-  els.unlockHeaderBtn.classList.toggle("hidden", currentState !== "ready-partial");
-  if (!ready) stopCountdown();
-}
-
 // Drops everything decrypted, so a locked popup has nothing left to find.
 function forgetDecrypted() {
   allItems = [];
-  folderTarget = null;
-  els.search.value = "";
+  saveTarget = null;
+  renameTarget = null;
+  openItems.clear();
+  closedFolders.clear();
+  for (const field of [els.search, els.saveText, els.saveLabel, els.saveFolder, els.renameInput]) {
+    field.value = "";
+  }
   els.list.replaceChildren();
   els.folderChips.replaceChildren();
+  els.confirmText.textContent = "";
   closeDialogs();
   hideToast();
 }
 
-async function init() {
-  const status = await send({ type: "GET_STATUS" });
-  if (!status.state) {
+// Asks the content script of the current tab. No answer means Chrome keeps
+// extensions out of that page, or it was open before SafeClip was.
+async function findPage() {
+  try {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    const answer = await chrome.tabs.sendMessage(tab.id, { type: "GET_PAGE" }, { frameId: 0 });
+    return new URL(answer.page).hostname.replace(/^www\./, "");
+  } catch (e) {
+    return null;
+  }
+}
+
+// Fetches the status and updates everything that shows it, except for the clips.
+async function refreshStatus() {
+  const answer = await send({ type: "GET_STATUS", page });
+  if (!answer.state) {
     showToast("SafeClip didn't respond. Close this and open it again.");
-    return;
+    return false;
+  }
+  status = answer;
+
+  const ready = status.state === "ready";
+  els.lockBtn.classList.toggle("hidden", !ready);
+  els.settingsBtn.classList.toggle("hidden", !ready);
+  els.newBtn.classList.toggle("hidden", !ready);
+  els.unlockHeaderBtn.classList.toggle("hidden", status.state !== "ready-partial");
+  els.savedLock.classList.toggle("hidden", ready);
+  if (ready && status.lockAt) startCountdown(status.lockAt);
+  else stopCountdown();
+
+  // Everything that takes the passphrase shares one lockout.
+  for (const [el, button] of [
+    [els.unlockError, els.unlockBtn],
+    [els.rotateError, els.rotateSaveBtn],
+    [els.importError, els.importSubmitBtn],
+  ]) {
+    if (status.lockedUntil) showLockout(el, button, status.lockedUntil);
+    else endLockout(el, button);
   }
 
-  currentState = status.state;
-  allowRecentWithoutPassphrase = !!status.allowRecentWithoutPassphrase;
-  els.autoLockSelect.value = String(status.autoLockMinutes || 0);
-  els.allowRecentToggle.checked = allowRecentWithoutPassphrase;
-  updateRecording(!!status.paused);
-  clearPassphrases();
-  updateHeaderControls();
-  if (currentState !== "ready") forgetDecrypted();
+  if (status.state !== "needs-setup") {
+    els.autoLockSelect.value = String(status.autoLockMinutes || 0);
+    els.allowRecentToggle.checked = status.allowRecentWithoutPassphrase;
+    renderRecording();
+    renderSites();
+  }
+  return true;
+}
 
-  if (currentState === "needs-setup") {
+async function init() {
+  if (!(await refreshStatus())) return;
+  clearPassphrases();
+  if (status.state !== "ready") {
+    forgetDecrypted();
+    selectTab("recent"); // Saved can't be shown once locked
+  }
+
+  if (status.state === "needs-setup") {
     showView("setup");
     els.setupPass1.focus();
-    return;
+  } else if (status.state === "needs-unlock") {
+    showUnlock();
+  } else {
+    showView("main");
+    await loadHistory();
+    els.search.focus();
+    if (status.state === "ready") resolvePendingAction();
   }
-
-  // Saved can't be shown once locked, so don't leave its tab selected.
-  if (currentState !== "ready") selectTab("recent");
-
-  if (currentState === "needs-unlock") {
-    showUnlock(status.lockedUntil);
-    return;
-  }
-
-  // "ready" or "ready-partial"
-  showView("main");
-  if (currentState === "ready" && status.lockAt) startCountdown(status.lockAt);
-  else stopCountdown();
-  await loadHistory();
-  els.search.focus();
-  if (currentState === "ready") resolvePendingAction();
 }
 
 // ---- Setup ----
@@ -255,25 +286,28 @@ onSubmit(els.setupForm, async () => {
   const problem = checkNewPassphrase(els.setupPass1.value, els.setupPass2.value);
   if (problem) return showError(els.setupError, problem);
 
-  const res = await send({
-    type: "SETUP_PASSPHRASE",
-    passphrase: els.setupPass1.value,
-    allowRecentWithoutPassphrase: els.setupAllowRecent.checked,
-  });
+  const res = await send({ type: "SETUP_PASSPHRASE", passphrase: els.setupPass1.value });
   if (!res.ok) return showError(els.setupError, describeFailure(res));
   await init();
 });
 
 // ---- Unlock ----
 
-function showUnlock(lockedUntil) {
-  const locked = currentState === "needs-unlock";
+function describeWaiting() {
+  if (status.waiting) {
+    return `${plural(status.waiting, "copy", "copies")} made while locked. Unlock to see ${status.waiting === 1 ? "it" : "them"}.`;
+  }
+  return "Copies you make meanwhile are sealed until you unlock.";
+}
+
+function showUnlock() {
+  const locked = status.state === "needs-unlock";
   showView("unlock");
+  els.unlockTitle.textContent = locked ? "SafeClip is locked" : "Enter your passphrase";
+  els.unlockNote.textContent = locked ? describeWaiting() : "Saved items need it, every time.";
   els.unlockCancelBtn.classList.toggle("hidden", locked);
   els.forgotBtn.classList.toggle("hidden", !locked);
-  els.lockedNote.classList.toggle("hidden", !locked);
-  if (lockedUntil) showLockout(els.unlockError, els.unlockBtn, lockedUntil);
-  else if (!els.unlockBtn.lockedOut) hideError(els.unlockError);
+  if (!els.unlockBtn.lockedOut) hideError(els.unlockError);
   els.unlockPass.focus();
 }
 
@@ -288,7 +322,7 @@ function resolvePendingAction() {
   pendingAction = null;
   if (action?.type === "star") {
     const item = allItems.find((i) => i.id === action.itemId);
-    if (item) openFolderPicker(item);
+    if (item) openSaveDialog(item);
   } else if (action?.type === "view-saved") {
     selectTab("saved");
   }
@@ -360,42 +394,110 @@ function startCountdown(lockAt) {
 
 // The deadline moves with activity, so follow it instead of assuming it stays put.
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area !== "session" || !changes.lockAt || currentState !== "ready") return;
+  if (area !== "session" || !changes.lockAt || status.state !== "ready") return;
   if (changes.lockAt.newValue) startCountdown(changes.lockAt.newValue);
   else init();
 });
 
 els.extendBtn.addEventListener("click", () => send({ type: "EXTEND_SESSION" }));
 
-// ---- Pausing ----
+// ---- Recording: pausing, and sites to leave alone ----
 
-function updateRecording(isPaused) {
-  paused = isPaused;
-  els.recordingBar.classList.toggle("recording--paused", paused);
-  els.recordingLabel.textContent = paused ? "Paused" : "Recording";
-  els.pauseBtn.textContent = paused ? "Resume" : "Pause";
-  els.pauseBtn.title = paused ? "Remember copies again" : "Stop remembering copies until you resume";
+function renderRecording() {
+  const time = (ts) => new Date(ts).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  let label = "Recording";
+  let dot = "dot";
+  if (status.paused) {
+    label = status.pausedUntil ? `Paused until ${time(status.pausedUntil)}` : "Paused";
+    dot = "dot dot--off";
+  } else if (page === null) {
+    label = "Can't hear this page";
+    dot = "dot dot--unheard";
+  } else if (status.pageIgnored) {
+    label = `Not recording on ${page}`;
+    dot = "dot dot--off";
+  }
+  els.recordLabel.textContent = label;
+  els.recordDot.className = dot;
+
+  const menu = [];
+  const add = (text, msg) => {
+    const button = make("button", "", text);
+    button.addEventListener("click", () => changeRecording(msg));
+    menu.push(button);
+  };
+  if (page === null) {
+    menu.push(
+      make("p", "", "If this page was open before SafeClip was installed or updated, reload it. Chrome's own pages can never be heard.")
+    );
+  }
+  if (status.paused) {
+    add("Resume recording", { type: "SET_PAUSED", value: false });
+  } else {
+    add("Pause for 1 hour", { type: "SET_PAUSED", value: true, minutes: 60 });
+    add("Pause until I resume", { type: "SET_PAUSED", value: true });
+  }
+  if (page && status.pageIgnored) {
+    // Settings may hold a parent of this site instead, those are managed there.
+    if (status.ignoredSites.includes(page)) {
+      add(`Record on ${page} again`, { type: "SET_SITE_IGNORED", site: page, value: false });
+    }
+  } else if (page) {
+    add(`Never record on ${page}`, { type: "SET_SITE_IGNORED", site: page, value: true });
+  }
+  els.recordMenu.replaceChildren(...menu);
 }
 
-els.pauseBtn.addEventListener("click", async () => {
-  const res = await send({ type: "SET_PAUSED", value: !paused });
+async function changeRecording(msg) {
+  els.recordMenu.hidePopover();
+  const res = await send(msg);
   if (!res.ok) return showToast(describeFailure(res));
-  updateRecording(!paused);
-  applyFilter(); // the empty message depends on it
+  await refreshStatus();
+  if (!els["view-main"].classList.contains("hidden")) renderList(); // the empty message depends on it
+}
+
+function renderSites() {
+  els.siteChips.replaceChildren(
+    ...status.ignoredSites.map((site) => {
+      const chip = make("button", "chip");
+      chip.title = chip.ariaLabel = `Record on ${site} again`;
+      chip.append(make("span", "", site), icon("close", "icon icon--small"));
+      chip.addEventListener("click", async () => {
+        const res = await send({ type: "SET_SITE_IGNORED", site, value: false });
+        if (!res.ok) return failSetting(res);
+        await refreshStatus();
+        els.siteInput.focus();
+      });
+      return chip;
+    })
+  );
+}
+
+onSubmit(els.siteForm, async () => {
+  hideError(els.siteError);
+  if (!els.siteInput.value.trim()) return;
+  const res = await send({ type: "SET_SITE_IGNORED", site: els.siteInput.value, value: true });
+  if (!res.ok) return showError(els.siteError, describeFailure(res));
+  els.siteInput.value = "";
+  await refreshStatus();
 });
 
 // ---- Settings ----
 
 els.settingsBtn.addEventListener("click", async () => {
+  hideError(els.siteError);
+  els.siteInput.value = page && !status.pageIgnored ? page : "";
   els.settingsPanel.showModal();
   els.settingsPanel.scrollTop = 0;
   const commands = await chrome.commands.getAll();
   const shortcut = commands.find((c) => c.name === "_execute_action")?.shortcut;
-  els.shortcutNote.classList.toggle("hidden", !shortcut);
-  els.shortcutNote.textContent = `Open SafeClip from any tab with ${shortcut}.`;
+  const about = [
+    "Encrypted on this device. Nothing is ever sent anywhere.",
+    shortcut && `Open SafeClip from any tab with ${shortcut}.`,
+    `Version ${chrome.runtime.getManifest().version}.`,
+  ];
+  els.about.textContent = about.filter(Boolean).join(" ");
 });
-
-els.settingsCloseBtn.addEventListener("click", () => els.settingsPanel.close());
 
 els.autoLockSelect.addEventListener("change", async () => {
   const res = await send({
@@ -406,12 +508,13 @@ els.autoLockSelect.addEventListener("change", async () => {
 });
 
 els.allowRecentToggle.addEventListener("change", async () => {
-  const value = els.allowRecentToggle.checked;
   els.allowRecentToggle.disabled = true;
-  const res = await send({ type: "SET_ALLOW_RECENT_WITHOUT_PASSPHRASE", value });
+  const res = await send({
+    type: "SET_ALLOW_RECENT_WITHOUT_PASSPHRASE",
+    value: els.allowRecentToggle.checked,
+  });
   els.allowRecentToggle.disabled = false;
-  if (res.ok) allowRecentWithoutPassphrase = value;
-  else failSetting(res);
+  if (!res.ok) failSetting(res);
 });
 
 // Shows what is really set again, along with why the change didn't stick.
@@ -474,16 +577,15 @@ const tabButtons = [...document.querySelectorAll(".tab")];
 function selectTab(tab) {
   activeTab = tab;
   for (const button of tabButtons) {
-    const active = button.dataset.tab === tab;
-    button.classList.toggle("active", active);
-    button.setAttribute("aria-selected", String(active));
+    button.setAttribute("aria-selected", String(button.dataset.tab === tab));
   }
-  applyFilter();
+  renderList();
+  els.list.scrollTop = 0;
 }
 
 for (const button of tabButtons) {
   button.addEventListener("click", () => {
-    if (button.dataset.tab === "saved" && currentState !== "ready") {
+    if (button.dataset.tab === "saved" && status.state !== "ready") {
       requireUnlock({ type: "view-saved" });
     } else {
       selectTab(button.dataset.tab);
@@ -491,180 +593,218 @@ for (const button of tabButtons) {
   });
 }
 
-// ---- History rendering ----
+// ---- The list ----
+
+const PREVIEW_CHARS = 200;
 
 function timeAgo(ts) {
-  const seconds = Math.floor((Date.now() - ts) / 1000);
-  if (seconds < 60) return "just now";
-  const minutes = Math.floor(seconds / 60);
-  if (minutes < 60) return `${minutes}m ago`;
-  const hours = Math.floor(minutes / 60);
-  if (hours < 24) return `${hours}h ago`;
-  const days = Math.floor(hours / 24);
-  return `${days}d ago`;
+  const minutes = Math.floor((Date.now() - ts) / 60000);
+  if (minutes < 1) return "now";
+  if (minutes < 60) return `${minutes}m`;
+  if (minutes < 60 * 24) return `${Math.floor(minutes / 60)}h`;
+  return `${Math.floor(minutes / (60 * 24))}d`;
 }
 
-function preview(text) {
+const folderOf = (item) => item.folder || DEFAULT_FOLDER;
+
+// Prose reads better in the normal font. Code, links and numbers don't.
+function looksLikeCode(text) {
+  return /\n[ \t]+\S/.test(text) || !/[^\S\n]/.test(text.trim());
+}
+
+// Two lines' worth, starting near the first match when searching.
+function preview(text, query) {
+  let start = 0;
+  if (query) {
+    const match = text.toLowerCase().indexOf(query);
+    if (match > 60) start = match - 30;
+  }
   // Skip blank lines up front, but keep the indentation of the first real one.
-  const trimmed = text.replace(/^\s*\n/, "").trimEnd();
-  return trimmed.length > 220 ? trimmed.slice(0, 220) + "…" : trimmed;
+  const from = text.slice(start).replace(/^\s*\n/, "").trimEnd();
+  const shown = from.length > PREVIEW_CHARS ? from.slice(0, PREVIEW_CHARS) + "…" : from;
+  return start > 0 ? "…" + shown : shown;
 }
 
-function buildAction(iconName, label, modifier, onClick) {
-  const button = make("button", `clip__action ${modifier}`);
-  button.title = label;
-  button.setAttribute("aria-label", label);
-  button.append(icon(iconName));
-  button.addEventListener("click", (e) => {
-    e.stopPropagation(); // the card itself copies
-    onClick();
-  });
-  return button;
+function highlight(text, query) {
+  const lower = text.toLowerCase();
+  // Lowercasing can change the length of some alphabets, then positions don't line up.
+  if (!query || lower.length !== text.length) return [text];
+  const parts = [];
+  let from = 0;
+  for (let at = lower.indexOf(query); at !== -1; at = lower.indexOf(query, from)) {
+    parts.push(text.slice(from, at), make("mark", "", text.slice(at, at + query.length)));
+    from = at + query.length;
+  }
+  return [...parts, text.slice(from)];
 }
 
-function buildItemRow(item) {
-  const li = make("li", "clip");
-  li.title = "Click to copy";
+function buildClip(item, query) {
+  const li = els.clipTemplate.content.firstElementChild.cloneNode(true);
+  const [copyBtn, timeEl, actions] = li.children;
+  const [labelEl, textEl] = copyBtn.children;
+  const [expandBtn, editBtn, starBtn] = actions.children;
+  const open = openItems.has(item.id);
+  const short = preview(item.text, query);
+  li.dataset.id = item.id;
+  li.classList.toggle("clip--open", open);
 
-  const textEl = make("button", "clip__text", preview(item.text));
+  labelEl.append(...highlight(item.label || "", query));
+  if (item.hidden && !open) textEl.textContent = "••••••••••";
+  else textEl.append(...highlight(open ? item.text : short, query));
+  textEl.classList.toggle("clip__text--mono", looksLikeCode(item.text));
 
-  const timeEl = make("span", "clip__time", timeAgo(item.ts));
+  timeEl.textContent = timeAgo(item.ts);
   timeEl.title = new Date(item.ts).toLocaleString();
   if (item.truncated) {
-    timeEl.textContent += " · cut short";
+    timeEl.textContent = `cut short · ${timeEl.textContent}`;
     timeEl.title = `Too long to keep whole, only the first ${item.text.length.toLocaleString()} characters are here`;
   }
 
-  const actionsEl = make("span", "clip__actions");
-  if (item.starred) {
-    actionsEl.append(
-      buildAction("folder", "Move to another folder", "", () => openFolderPicker(item)),
-      buildAction("star", "Unstar", "clip__action--star clip__action--on", () => unstar(item))
-    );
-  } else {
-    actionsEl.append(
-      buildAction("star", "Star to keep this permanently", "clip__action--star", () => star(item))
-    );
-  }
-  actionsEl.append(
-    buildAction("trash", "Delete", "clip__action--delete", () => deleteItem(item))
-  );
-
-  const metaEl = make("div", "clip__meta");
-  metaEl.append(timeEl, actionsEl);
-  li.append(textEl, metaEl);
-
-  li.addEventListener("click", () => copyItem(item, li));
-  textEl.addEventListener("keydown", (e) => {
-    if (e.key === "Delete") deleteItem(item);
-  });
+  // Roughly what doesn't fit on the two lines a row has.
+  const long = item.text.trim().length > 90 || item.text.trim().split("\n", 3).length > 2;
+  expandBtn.classList.toggle("hidden", !item.hidden && !long);
+  expandBtn.title = expandBtn.ariaLabel = open ? "Show less" : "Show all";
+  if (item.hidden) setIcon(expandBtn, open ? "eye-off" : "eye");
+  editBtn.classList.toggle("hidden", !item.starred);
+  starBtn.classList.toggle("action--on", item.starred);
+  starBtn.title = starBtn.ariaLabel = item.starred ? "Move back to Recent" : "Save";
   return li;
 }
 
-function buildFolder(name, items, expanded) {
-  const li = make("li", "folder");
-  const row = make("button", "folder-row");
-  row.setAttribute("aria-expanded", String(expanded));
-  row.append(
-    icon("folder", "icon folder-icon"),
-    make("span", "folder-name", name),
-    make("span", "folder-count", String(items.length)),
-    icon("chevron", "icon folder-chevron")
-  );
-  row.addEventListener("click", () => {
-    if (expandedFolders.has(name)) expandedFolders.delete(name);
-    else expandedFolders.add(name);
-    applyFilter();
-  });
-  row.dataset.folder = name;
-  li.append(row);
-
-  if (expanded) {
-    const container = make("ul", "folder-items");
-    container.append(...items.map(buildItemRow));
-    li.append(container);
-  }
+function buildFolder(name, items, query) {
+  const li = els.folderTemplate.content.firstElementChild.cloneNode(true);
+  const [row, list] = li.children;
+  const [, nameEl, countEl] = row.firstElementChild.children;
+  const open = !!query || !closedFolders.has(name);
+  li.dataset.folder = name;
+  row.firstElementChild.setAttribute("aria-expanded", String(open));
+  nameEl.append(...highlight(name, query));
+  countEl.textContent = items.length;
+  if (open) list.append(...items.map((item) => buildClip(item, query)));
   return li;
 }
 
-function emptyMessage(searching) {
-  if (searching) return "No matches.";
-  if (activeTab === "saved") return "Nothing saved yet. Star something in Recent to keep it here.";
-  if (paused) return "SafeClip is paused. Copies aren't being remembered.";
-  return "Nothing copied yet. Select text on any page and copy it, it'll show up here.\n\nPages that were open before SafeClip was installed or updated need a reload first.";
+function setIcon(button, name) {
+  button.querySelector("use").setAttribute("href", `#icon-${name}`);
 }
 
-function applyFilter() {
-  const query = els.search.value.trim().toLowerCase();
+function icon(name, className) {
+  const svg = els.clipTemplate.content.querySelector("svg").cloneNode(true);
+  svg.setAttribute("class", className);
+  svg.firstElementChild.setAttribute("href", `#icon-${name}`);
+  return svg;
+}
+
+function emptyMessage(query) {
+  if (query) return "Nothing matches.";
+  if (activeTab === "saved") {
+    return "Nothing saved yet.\n\nStar something in Recent to keep it, or write something down with the plus at the top.";
+  }
+  if (status.paused) return "SafeClip is paused. Copies aren't being remembered.";
+  return "Nothing copied yet.\n\nCopy some text on any page and it shows up here. Pages that were already open need a reload first.";
+}
+
+function getQuery() {
+  return els.search.value.trim().toLowerCase();
+}
+
+function renderList() {
+  const query = getQuery();
   const saved = activeTab === "saved";
-  const folderOf = (item) => item.folder || DEFAULT_FOLDER;
+  const matches = (item) =>
+    !query ||
+    item.text.toLowerCase().includes(query) ||
+    item.label?.toLowerCase().includes(query) ||
+    (saved && folderOf(item).toLowerCase().includes(query));
+  const items = allItems.filter((item) => item.starred === saved && matches(item));
 
-  const items = allItems
-    .filter((item) => item.starred === saved)
-    .filter(
-      (item) =>
-        !query ||
-        item.text.toLowerCase().includes(query) ||
-        (saved && folderOf(item).toLowerCase().includes(query))
-    )
-    .sort((a, b) => b.ts - a.ts);
+  let rows;
+  if (saved) {
+    const folders = new Map();
+    for (const item of items) {
+      if (!folders.has(folderOf(item))) folders.set(folderOf(item), []);
+      folders.get(folderOf(item)).push(item);
+    }
+    rows = [...folders.keys()]
+      .sort((a, b) => a.localeCompare(b))
+      .map((name) => buildFolder(name, folders.get(name), query));
+  } else {
+    rows = items.map((item) => buildClip(item, query));
+  }
+
+  // Rebuilding the list drops focus, which would strand anyone on a keyboard.
+  const position = listStops().indexOf(document.activeElement);
+  els.list.replaceChildren(...rows);
+  if (position !== -1) (listStops()[position] || listStops().at(-1) || els.search).focus();
 
   els.empty.classList.toggle("hidden", items.length > 0);
   els.list.classList.toggle("hidden", items.length === 0);
-  els.empty.textContent = emptyMessage(!!query);
-
-  const focusedFolder = document.activeElement?.dataset?.folder;
-  if (saved) {
-    const folders = groupBy(items, folderOf);
-    const names = [...folders.keys()].sort((a, b) => a.localeCompare(b));
-    els.list.replaceChildren(
-      ...names.map((name) =>
-        buildFolder(name, folders.get(name), !!query || expandedFolders.has(name))
-      )
-    );
-  } else {
-    els.list.replaceChildren(...items.map(buildItemRow));
-  }
-  // Rebuilding the list drops focus, which would strand anyone on a keyboard.
-  if (focusedFolder !== undefined) {
-    listStops().find((el) => el.dataset.folder === focusedFolder)?.focus();
-  }
-
+  els.empty.textContent = emptyMessage(query);
   const savedCount = allItems.filter((item) => item.starred).length;
   els.recentCount.textContent = allItems.length - savedCount || "";
   els.savedCount.textContent = savedCount || "";
-  els.savedLock.classList.toggle("hidden", currentState === "ready");
-}
-
-function groupBy(items, keyOf) {
-  const groups = new Map();
-  for (const item of items) {
-    const key = keyOf(item);
-    if (!groups.has(key)) groups.set(key, []);
-    groups.get(key).push(item);
-  }
-  return groups;
 }
 
 async function loadHistory() {
   const res = await send({ type: "DECRYPT_ALL" });
-  allItems = res.history || [];
-  applyFilter();
+  allItems = (res.history || []).sort((a, b) => b.ts - a.ts);
+  renderList();
 }
 
-els.search.addEventListener("input", applyFilter);
+els.search.addEventListener("input", () => {
+  renderList();
+  els.list.scrollTop = 0;
+});
+
+// One listener for the whole list, instead of a handful on every row.
+els.list.addEventListener("click", (e) => {
+  const action = e.target.closest("[data-action]")?.dataset.action;
+  const folder = e.target.closest(".folder__row")?.parentElement.dataset.folder;
+  if (folder !== undefined) {
+    if (action === "rename") openRenameDialog(folder);
+    else toggleFolder(folder);
+    return;
+  }
+
+  const li = e.target.closest(".clip");
+  const item = allItems.find((i) => i.id === li?.dataset.id);
+  if (!item) return;
+  if (action === "expand") toggleItem(item);
+  else if (action === "edit") openSaveDialog(item);
+  else if (action === "star") star(item);
+  else if (action === "delete") deleteItem(item);
+  else if (!getSelection().toString()) copyItem(item, li, e.detail === 0);
+});
+
+function toggleFolder(name) {
+  if (!closedFolders.delete(name)) closedFolders.add(name);
+  renderList();
+}
+
+function toggleItem(item) {
+  if (!openItems.delete(item.id)) openItems.add(item.id);
+  const li = els.list.querySelector(`[data-id="${item.id}"]`);
+  const focused = document.activeElement;
+  const index = [...li.querySelectorAll("button")].indexOf(focused);
+  const fresh = buildClip(item, getQuery());
+  li.replaceWith(fresh);
+  if (index !== -1) fresh.querySelectorAll("button")[index].focus();
+}
 
 // ---- Item actions ----
 
-async function copyItem(item, li) {
+// From the keyboard, copying is the last thing you do here: close, so that
+// focus is back on the page and ready to paste.
+async function copyItem(item, li, close) {
   try {
     await navigator.clipboard.writeText(item.text);
-    li.classList.add("copied");
-    setTimeout(() => li.classList.remove("copied"), 450);
-    showToast("Copied");
   } catch (e) {
-    // popup lost focus before the write landed, nothing to do
+    return showToast("Chrome didn't allow the copy. Try again.");
   }
+  li.classList.add("copied");
+  setTimeout(() => li.classList.remove("copied"), 450);
+  showToast("Copied");
+  if (close) setTimeout(() => window.close(), 250);
 }
 
 // Sends a change and shows its result, whether it worked or not.
@@ -677,90 +817,159 @@ async function changeItem(msg, toast, undo) {
 }
 
 function star(item) {
-  if (currentState === "ready") openFolderPicker(item);
-  else requireUnlock({ type: "star", itemId: item.id });
-}
-
-function unstar(item) {
-  changeItem({ type: "SET_ITEM_META", id: item.id, starred: false }, "Moved back to Recent", () =>
-    saveToFolder(item.id, item.folder)
-  );
-}
-
-function saveToFolder(id, folder) {
-  expandedFolders.add(folder);
-  return changeItem({ type: "SET_ITEM_META", id, starred: true, folder }, `Saved to ${folder}`);
+  if (status.state !== "ready") {
+    requireUnlock({ type: "star", itemId: item.id });
+  } else if (item.starred) {
+    changeItem({ type: "UNSTAR_ITEM", id: item.id }, "Moved back to Recent", () =>
+      changeItem({ type: "SAVE_ITEM", id: item.id, folder: item.folder }, `Back in ${folderOf(item)}`)
+    );
+  } else {
+    openSaveDialog(item);
+  }
 }
 
 async function deleteItem(item) {
   if (item.starred) {
-    const sure = await askConfirm("Delete this saved item?", preview(item.text), "Delete");
-    if (!sure) return;
+    const what = item.label || (item.hidden ? "A hidden clip" : preview(item.text));
+    if (!(await askConfirm("Delete this saved item?", what, "Delete"))) return;
   }
-  const stops = listStops();
-  const position = stops.indexOf(document.activeElement);
   await changeItem({ type: "DELETE_ITEM", id: item.id }, "Deleted", ({ removed }) =>
     changeItem({ type: "RESTORE_ITEM", entry: removed }, "Put back")
   );
-  if (position !== -1) (listStops()[position] || listStops().at(-1) || els.search).focus();
 }
 
-// ---- Keyboard: arrows walk the list, Enter in search copies the top result ----
+// ---- Keyboard: up and down walk the list, left and right close and open ----
 
 function listStops() {
-  return [...els.list.querySelectorAll(".clip__text, .folder-row")];
+  return [...els.list.querySelectorAll(".clip__copy, .folder__toggle")];
 }
 
 els["view-main"].addEventListener("keydown", (e) => {
   const inSearch = e.target === els.search;
-  if (e.key === "Enter" && inSearch) {
-    els.list.querySelector(".clip__text")?.click();
+  if (inSearch && e.key === "Enter") {
+    els.list.querySelector(".clip__copy")?.click(); // the top result
     return;
   }
-  if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
 
   const stops = listStops();
   const position = stops.indexOf(e.target);
-  if (position === -1 && !inSearch) return;
-  const next = position + (e.key === "ArrowDown" ? 1 : -1);
-  if (inSearch && e.key === "ArrowUp") return;
-  e.preventDefault();
-  if (next < 0) els.search.focus();
-  else stops[next]?.focus();
+  if (!inSearch && position === -1) return;
+
+  if (e.key === "ArrowDown" || (e.key === "ArrowUp" && !inSearch)) {
+    e.preventDefault();
+    const next = position + (e.key === "ArrowDown" ? 1 : -1);
+    if (next < 0) els.search.focus();
+    else stops[next]?.focus();
+    return;
+  }
+  if (inSearch) return;
+
+  const item = allItems.find((i) => i.id === e.target.parentElement.dataset.id);
+  const folder = e.target.closest(".folder__row")?.parentElement.dataset.folder;
+  if (e.key === "Delete" && item) {
+    deleteItem(item);
+  } else if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
+    const open = item ? openItems.has(item.id) : !closedFolders.has(folder);
+    if (open === (e.key === "ArrowRight")) return;
+    if (item) toggleItem(item);
+    else toggleFolder(folder);
+  }
 });
 
-// ---- Folder picker ----
+// ---- Save dialog: starring, editing, and writing something new ----
 
-function openFolderPicker(item) {
-  folderTarget = item;
-  els.folderTitle.textContent = item.starred ? "Move to folder" : "Save to folder";
+function openSaveDialog(item) {
+  const starring = item && !item.starred;
+  els.saveTitle.textContent = !item ? "New clip" : starring ? "Save clip" : "Edit clip";
+  els.saveText.value = item?.text ?? "";
+  // A text area normalizes line endings, so compare against what it made of it.
+  saveTarget = { id: item?.id, text: els.saveText.value };
+  els.saveLabel.value = item?.label ?? "";
+  els.saveHidden.checked = !!item?.hidden;
 
-  const folders = new Set(allItems.filter((i) => i.starred && i.folder).map((i) => i.folder));
+  const saved = allItems.filter((i) => i.starred);
+  const lastUsed = saved.length > 0 ? folderOf(saved[0]) : DEFAULT_FOLDER;
+  const folders = [...new Set(saved.map(folderOf))].sort((a, b) => a.localeCompare(b));
+  els.saveFolder.value = item?.starred ? folderOf(item) : lastUsed;
   els.folderChips.replaceChildren(
-    ...[...folders]
-      .sort((a, b) => a.localeCompare(b))
-      .map((folder) => {
-        const current = item.starred && item.folder === folder;
-        const chip = make("button", current ? "chip chip--current" : "chip", folder);
-        chip.addEventListener("click", () => confirmFolder(folder));
-        return chip;
-      })
+    ...folders.map((folder) => {
+      const chip = make("button", "chip");
+      chip.append(make("span", "", folder));
+      chip.addEventListener("click", () => {
+        els.saveFolder.value = folder;
+        markFolderChip();
+      });
+      return chip;
+    })
   );
+  markFolderChip();
 
-  els.newFolderInput.value = "";
-  els.folderPicker.showModal();
-  els.newFolderInput.focus();
+  hideError(els.saveError);
+  els.savePanel.showModal();
+  if (starring) els.saveFolder.select();
+  else (item ? els.saveLabel : els.saveText).focus();
 }
 
-async function confirmFolder(name) {
-  const item = folderTarget;
-  folderTarget = null;
-  els.folderPicker.close();
-  if (!item || (item.starred && item.folder === name)) return;
-  await saveToFolder(item.id, name);
+function markFolderChip() {
+  for (const chip of els.folderChips.children) {
+    chip.setAttribute("aria-pressed", String(chip.textContent === els.saveFolder.value.trim()));
+  }
 }
 
-onSubmit(els.folderForm, () => confirmFolder(els.newFolderInput.value.trim() || DEFAULT_FOLDER));
+els.newBtn.addEventListener("click", () => openSaveDialog(null));
+els.saveFolder.addEventListener("input", markFolderChip);
+els.saveText.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) els.saveForm.requestSubmit();
+});
+
+onSubmit(els.saveForm, async () => {
+  if (!saveTarget) return;
+  hideError(els.saveError);
+  const { id, text } = saveTarget;
+  const folder = els.saveFolder.value.trim() || DEFAULT_FOLDER;
+  const res = await send({
+    type: "SAVE_ITEM",
+    id,
+    text: els.saveText.value === text && id ? undefined : els.saveText.value,
+    label: els.saveLabel.value,
+    folder,
+    hidden: els.saveHidden.checked,
+  });
+  if (!res.ok) return showError(els.saveError, describeFailure(res));
+  closedFolders.delete(folder);
+  els.savePanel.close();
+  await loadHistory();
+  showToast(`Saved in ${folder}`);
+});
+
+els.savePanel.addEventListener("close", () => {
+  saveTarget = null;
+  els.saveText.value = "";
+});
+
+// ---- Rename folder ----
+
+function openRenameDialog(folder) {
+  renameTarget = folder;
+  els.renameInput.value = folder;
+  els.renameNote.classList.add("hidden");
+  els.renamePanel.showModal();
+  els.renameInput.select();
+}
+
+els.renameInput.addEventListener("input", () => {
+  const name = els.renameInput.value.trim();
+  const taken = allItems.some((item) => item.starred && folderOf(item) === name);
+  els.renameNote.classList.toggle("hidden", !taken || name === renameTarget);
+});
+
+onSubmit(els.renameForm, async () => {
+  const from = renameTarget;
+  const to = els.renameInput.value.trim();
+  if (!from || !to) return;
+  els.renamePanel.close();
+  if (from !== to) await changeItem({ type: "RENAME_FOLDER", from, to }, `Renamed to ${to}`);
+});
 
 // ---- Export / import ----
 
@@ -799,7 +1008,7 @@ els.importFile.addEventListener("change", async () => {
   if (!info.ok) return showToast("That doesn't look like a valid SafeClip backup file.");
 
   pendingImport = { backup, needsBackupPassphrase: info.needsBackupPassphrase };
-  const items = info.count === 1 ? "1 item" : `${info.count} items`;
+  const items = plural(info.count, "item", "items");
   const date = info.exportedAt ? `, exported ${new Date(info.exportedAt).toLocaleDateString()}` : "";
   els.importSummary.textContent = `${items}${date}.`;
   els.importForm.reset();
@@ -811,7 +1020,7 @@ els.importFile.addEventListener("change", async () => {
 
 function importMode() {
   // A fresh install has no vault to add to or replace.
-  if (currentState === "needs-setup") return "restore";
+  if (status.state === "needs-setup") return "restore";
   return els.importForm.elements.importMode.value;
 }
 
@@ -879,10 +1088,13 @@ onSubmit(els.importForm, async (button) => {
 });
 
 function describeImport({ added, overLimit, unreadable }) {
-  const parts = [added === 0 ? "Nothing new to add" : `Imported ${added} ${added === 1 ? "item" : "items"}`];
+  const parts = [added === 0 ? "Nothing new to add" : `Imported ${plural(added, "item", "items")}`];
   if (overLimit) parts.push(`${overLimit} left out because Saved is full`);
   if (unreadable) parts.push(`${unreadable} couldn't be read`);
   return parts.join(", ") + ".";
 }
 
-init();
+findPage().then((site) => {
+  page = site;
+  init();
+});

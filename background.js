@@ -2,18 +2,21 @@
 // background service worker. The popup never touches raw storage or
 // keys directly. It only ever talks to this file via messages.
 //
-// Two independent encryption keys exist:
+// Three kinds of keys exist:
 //  - The PASSPHRASE key (derived from what you type in, never stored).
 //    Saved items are ALWAYS under this key, no matter what. Starring
 //    something requires having this key available (i.e. being unlocked).
 //  - The RECENT key (a random key stored locally, no passphrase needed).
 //    Only ever used for unstarred Recent items, and only if the person
 //    has explicitly turned that convenience on. Never used for Saved.
+//  - The INBOX key pair, for copies made while locked. The public half can
+//    seal a copy at any time. Only the private half opens it again, and that
+//    one is stored encrypted under the passphrase key.
 
-const RECENT_LIMIT = 30;
+const RECENT_LIMIT = 100;
 const SAVED_LIMIT = 300;
 const MAX_CLIP_CHARS = 20000; // content.js sends one more than this, so a cut-off clip can be flagged
-const MAX_FOLDER_CHARS = 60;
+const MAX_NAME_CHARS = 60; // folders and labels
 const MIN_PASSPHRASE_CHARS = 8;
 
 const KDF_ITERATIONS = 600000;
@@ -22,9 +25,11 @@ const MAX_KDF_ITERATIONS = 10000000; // a backup file asking for more than this 
 
 const VERIFY_PLAINTEXT = "safeclip-verify-v1";
 const VERIFY_AAD = "safeclip-verifier";
+const INBOX_CONTEXT = "safeclip-inbox";
 const PADDING_BLOCK = 256;
 
 const AUTO_LOCK_ALARM = "safeclip-auto-lock";
+const RESUME_ALARM = "safeclip-resume";
 const DEFAULT_AUTO_LOCK_MINUTES = 15;
 
 const MAX_ATTEMPTS_BEFORE_LOCKOUT = 5;
@@ -72,8 +77,19 @@ async function getConfig() {
 }
 
 async function getSettings() {
-  const { settings } = await chrome.storage.local.get("settings");
-  return { autoLockMinutes: DEFAULT_AUTO_LOCK_MINUTES, paused: false, ...settings };
+  const { settings: stored } = await chrome.storage.local.get("settings");
+  const settings = {
+    autoLockMinutes: DEFAULT_AUTO_LOCK_MINUTES,
+    paused: false,
+    pausedUntil: null, // null while paused means until resumed by hand
+    ignoredSites: [],
+    ...stored,
+  };
+  if (settings.pausedUntil && Date.now() >= settings.pausedUntil) {
+    settings.paused = false;
+    settings.pausedUntil = null;
+  }
+  return settings;
 }
 
 async function saveSettings(changes) {
@@ -134,13 +150,17 @@ async function encryptBytes(key, bytes, aad) {
   return { iv: bufToBase64(iv), data: bufToBase64(cipherBuf) };
 }
 
-async function decryptText(key, { iv, data }, aad) {
+function decryptBytes(key, { iv, data }, aad) {
   const params = {
     name: "AES-GCM",
     iv: base64ToBytes(iv),
     additionalData: new TextEncoder().encode(aad),
   };
-  return new TextDecoder().decode(await crypto.subtle.decrypt(params, key, base64ToBytes(data)));
+  return crypto.subtle.decrypt(params, key, base64ToBytes(data));
+}
+
+async function decryptText(key, sealed, aad) {
+  return new TextDecoder().decode(await decryptBytes(key, sealed, aad));
 }
 
 // ---------- Entries ----------
@@ -152,6 +172,10 @@ async function sealEntry(envelope, key, id) {
   const padded = new Uint8Array(Math.ceil(json.length / PADDING_BLOCK) * PADDING_BLOCK).fill(0x20);
   padded.set(json);
   return { id, ...(await encryptBytes(key, padded, id)) };
+}
+
+function cleanName(name) {
+  return typeof name === "string" ? name.trim().slice(0, MAX_NAME_CHARS) : "";
 }
 
 // Opens one entry with whichever key fits. An entry none of them opens (e.g.
@@ -167,8 +191,10 @@ async function openEntry(entry, keys) {
         text: raw.text,
         ts: Number.isFinite(raw.ts) ? raw.ts : 0,
         starred: !!raw.starred,
-        folder: typeof raw.folder === "string" ? raw.folder : null,
+        folder: cleanName(raw.folder) || null,
       };
+      if (cleanName(raw.label)) envelope.label = cleanName(raw.label);
+      if (raw.hidden) envelope.hidden = true; // shown as dots until asked for
       if (raw.truncated) envelope.truncated = true;
       return { entry, envelope, key };
     } catch (e) {
@@ -205,6 +231,16 @@ function pruneRecent(items) {
     .sort((a, b) => b.envelope.ts - a.envelope.ts)
     .slice(0, RECENT_LIMIT);
   return [...items.filter((item) => !isRecent(item)), ...recent].map((item) => item.entry);
+}
+
+// Adds a copy to Recent. One that is already there moves up instead of doubling.
+async function withCopy(items, envelope, key) {
+  const readable = items.filter((item) => item.envelope);
+  const newest = readable.reduce((a, b) => (a && a.envelope.ts > b.envelope.ts ? a : b), null);
+  if (newest?.envelope.text === envelope.text) return items;
+  const entry = await sealEntry(envelope, key, crypto.randomUUID());
+  const others = items.filter((item) => !(isRecent(item) && item.envelope.text === envelope.text));
+  return [...others, { entry, envelope }];
 }
 
 // ---------- Session key cache (memory-only, wiped when Chrome fully closes) ----------
@@ -261,6 +297,80 @@ async function getActiveKeys(config) {
   };
 }
 
+// ---------- The inbox (copies made while locked) ----------
+
+const ECDH = { name: "ECDH", namedCurve: "P-256" };
+
+async function createInboxKeys(passKey) {
+  const pair = await crypto.subtle.generateKey(ECDH, true, ["deriveBits"]);
+  const privateKey = await crypto.subtle.exportKey("pkcs8", pair.privateKey);
+  return {
+    inboxPublicKey: bufToBase64(await crypto.subtle.exportKey("raw", pair.publicKey)),
+    inboxPrivateKey: await encryptBytes(passKey, privateKey, INBOX_CONTEXT),
+  };
+}
+
+function importInboxPublicKey(b64) {
+  return crypto.subtle.importKey("raw", base64ToBytes(b64), ECDH, false, []);
+}
+
+// Both sides arrive at the same AES key: the sealing side with a throwaway
+// private key, the opening side with the inbox's.
+async function deriveInboxKey(privateKey, publicKey, senderKeyB64) {
+  const secret = await crypto.subtle.deriveBits({ name: "ECDH", public: publicKey }, privateKey, 256);
+  const base = await crypto.subtle.importKey("raw", secret, "HKDF", false, ["deriveKey"]);
+  const info = new TextEncoder().encode(INBOX_CONTEXT);
+  return crypto.subtle.deriveKey(
+    { name: "HKDF", hash: "SHA-256", salt: base64ToBytes(senderKeyB64), info },
+    base,
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["encrypt", "decrypt"]
+  );
+}
+
+async function readInbox() {
+  const { inbox = [] } = await chrome.storage.local.get("inbox");
+  return inbox;
+}
+
+async function addToInbox(envelope, config) {
+  const sender = await crypto.subtle.generateKey(ECDH, true, ["deriveBits"]);
+  const senderKey = bufToBase64(await crypto.subtle.exportKey("raw", sender.publicKey));
+  const inboxKey = await importInboxPublicKey(config.inboxPublicKey);
+  const key = await deriveInboxKey(sender.privateKey, inboxKey, senderKey);
+  const sealed = { ...(await sealEntry(envelope, key, crypto.randomUUID())), senderKey };
+  // Nothing in here can be read right now, so the order is all there is to go by.
+  await chrome.storage.local.set({ inbox: [...(await readInbox()), sealed].slice(-RECENT_LIMIT) });
+}
+
+// Moves what was copied while locked into Recent.
+async function emptyInbox(config, passKey) {
+  const inbox = await readInbox();
+  if (inbox.length === 0) return;
+
+  const pkcs8 = await decryptBytes(passKey, config.inboxPrivateKey, INBOX_CONTEXT);
+  const privateKey = await crypto.subtle.importKey("pkcs8", pkcs8, ECDH, false, ["deriveBits"]);
+  const opened = await Promise.all(
+    inbox.map(async (sealed) => {
+      try {
+        const senderKey = await importInboxPublicKey(sealed.senderKey);
+        const key = await deriveInboxKey(privateKey, senderKey, sealed.senderKey);
+        return (await openEntry(sealed, [key])).envelope;
+      } catch (e) {
+        return null; // damaged, and there is no other key that could open it
+      }
+    })
+  );
+
+  const recentKey = config.allowRecentWithoutPassphrase ? await getOrCreateRecentKey() : null;
+  let items = await openHistory(await readHistory(), [passKey, recentKey]);
+  for (const envelope of opened) {
+    if (envelope) items = await withCopy(items, envelope, recentKey || passKey);
+  }
+  await chrome.storage.local.set({ history: sortForStorage(pruneRecent(items)), inbox: [] });
+}
+
 // ---------- Auto-lock ----------
 
 async function scheduleAutoLock() {
@@ -281,6 +391,13 @@ async function lockNow() {
 }
 
 chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name === RESUME_ALARM) {
+    enqueue(async () => {
+      // Usually getSettings() already saw the time pass, and only the badge is behind.
+      if ((await getSettings()).pausedUntil) await setPaused(false);
+      else await refreshBadge();
+    });
+  }
   if (alarm.name !== AUTO_LOCK_ALARM) return;
   enqueue(async () => {
     // Activity may have pushed the deadline out while this was waiting its turn.
@@ -302,6 +419,7 @@ async function createPassphraseConfig(passphrase) {
       iterations: KDF_ITERATIONS,
       verifyIv: verify.iv,
       verifyData: verify.data,
+      ...(await createInboxKeys(key)),
     },
   };
 }
@@ -371,6 +489,7 @@ async function setupPassphrase(passphrase, allowRecentWithoutPassphrase) {
 
 // Derives a new passphrase key and moves the vault onto it.
 async function moveVaultToNewKey(config, oldKey, passphrase) {
+  await emptyInbox(config, oldKey); // its key pair is about to be replaced
   const { key, fields } = await createPassphraseConfig(passphrase);
   // 1.0.x could leave a Recent key behind after the setting was turned off, so
   // read with whatever is stored, but only write with it if it's still wanted.
@@ -396,14 +515,17 @@ async function unlockWithPassphrase(passphrase) {
   await cacheSessionKey(key, config);
   await scheduleAutoLock();
 
-  // The passphrase is only at hand right now, so this is the moment to bring
-  // a vault from an older version up to the current iteration count.
-  if ((config.iterations || LEGACY_KDF_ITERATIONS) < KDF_ITERATIONS) {
-    try {
+  try {
+    await emptyInbox(config, key);
+    // The passphrase is only at hand right now, so this is the moment to bring
+    // a vault from an older version up to date.
+    const iterations = config.iterations || LEGACY_KDF_ITERATIONS;
+    if (iterations < KDF_ITERATIONS || !config.inboxPublicKey) {
       await moveVaultToNewKey(config, key, passphrase);
-    } catch (e) {
-      // Nothing was written, the vault still works as it is. Retried next unlock.
     }
+  } catch (e) {
+    // Each step is a single write that didn't happen, so nothing is lost and
+    // the vault works as it is. Retried on the next unlock.
   }
   return { ok: true };
 }
@@ -453,29 +575,33 @@ async function setAllowRecentWithoutPassphrase(allow) {
 
 async function eraseEverything() {
   await lockNow();
+  await chrome.alarms.clear(RESUME_ALARM);
   await chrome.storage.local.clear();
   await refreshBadge();
   return { ok: true };
 }
 
-async function getStatus() {
+// `page` is the page the popup was opened on, if SafeClip can hear it.
+async function getStatus(page) {
   const config = await getConfig();
   if (!config) return { state: "needs-setup" };
 
   const allowRecentWithoutPassphrase = !!config.allowRecentWithoutPassphrase;
-  const { autoLockMinutes, paused } = await getSettings();
-  const shared = { allowRecentWithoutPassphrase, autoLockMinutes, paused };
+  const settings = await getSettings();
+  const pageIgnored = isIgnoredSite(page, settings.ignoredSites);
+  const { lockoutUntil } = await getUnlockState();
+  const lockedUntil = lockoutUntil && Date.now() < lockoutUntil ? lockoutUntil : null;
+  const shared = { ...settings, allowRecentWithoutPassphrase, pageIgnored, lockedUntil };
 
   if (await getSessionKey(config)) {
     const { lockAt } = await chrome.storage.session.get("lockAt");
     return { ...shared, state: "ready", lockAt: lockAt || null };
   }
 
-  const { lockoutUntil } = await getUnlockState();
   return {
     ...shared,
     state: allowRecentWithoutPassphrase ? "ready-partial" : "needs-unlock",
-    lockedUntil: lockoutUntil && Date.now() < lockoutUntil ? lockoutUntil : null,
+    waiting: (await readInbox()).length,
   };
 }
 
@@ -494,10 +620,42 @@ async function extendSession() {
   return { ok: true };
 }
 
-async function setPaused(paused) {
-  await saveSettings({ paused });
+// Without a number of minutes it stays paused until resumed by hand.
+async function setPaused(paused, minutes) {
+  const timed = paused && Number.isInteger(minutes) && minutes > 0;
+  const pausedUntil = timed ? Date.now() + minutes * 60000 : null;
+  await saveSettings({ paused, pausedUntil });
+  if (timed) await chrome.alarms.create(RESUME_ALARM, { when: pausedUntil });
+  else await chrome.alarms.clear(RESUME_ALARM);
   await refreshBadge();
   return { ok: true };
+}
+
+// Takes a bare domain, a full address, or anything in between.
+function parseSite(input) {
+  try {
+    const address = String(input).trim();
+    const url = new URL(address.includes("://") ? address : `https://${address}`);
+    const site = url.hostname.replace(/^(\*|www)\./, "");
+    // Chrome escapes characters that don't belong in a name instead of refusing them.
+    return /^[a-z0-9._-]+$|^\[[0-9a-f:.]+\]$/.test(site) ? site : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+async function setSiteIgnored(input, ignored) {
+  const site = parseSite(input);
+  if (!site) return { ok: false, reason: "not-a-site" };
+  const others = (await getSettings()).ignoredSites.filter((other) => other !== site);
+  await saveSettings({ ignoredSites: ignored ? [...others, site].sort() : others });
+  return { ok: true };
+}
+
+// Ignoring example.com covers everything under it, such as shop.example.com.
+function isIgnoredSite(address, ignoredSites) {
+  const site = parseSite(address);
+  return !!site && ignoredSites.some((other) => site === other || site.endsWith(`.${other}`));
 }
 
 // The badge is the only sign of a paused SafeClip while the popup is closed.
@@ -521,33 +679,31 @@ chrome.runtime.onInstalled.addListener(() => enqueue(refreshBadge));
 
 // ---------- Clip storage ----------
 
-async function addClip(rawText) {
+// `sites` is where it was copied: the page, and the frame inside it if any.
+async function addClip(rawText, sites = []) {
   if (typeof rawText !== "string" || !rawText.trim()) return { ok: false };
   const config = await getConfig();
-  if (!config || (await getSettings()).paused) return { ok: false };
+  if (!config) return { ok: false };
+  const { paused, ignoredSites } = await getSettings();
+  if (paused || sites.some((site) => isIgnoredSite(site, ignoredSites))) return { ok: false };
+
+  const text = rawText.slice(0, MAX_CLIP_CHARS);
+  const envelope = { text, ts: Date.now(), starred: false, folder: null };
+  if (rawText.length > MAX_CLIP_CHARS) envelope.truncated = true;
 
   const { passKey, recentKey } = await getActiveKeys(config);
   if (passKey) await scheduleAutoLock();
 
   const writeKey = recentKey || passKey; // fixed by the setting, not by current lock state
-  if (!writeKey) return { ok: false }; // locked, and Recent isn't allowed without unlocking
-
-  const text = rawText.slice(0, MAX_CLIP_CHARS);
-  const items = await openHistory(await readHistory(), [recentKey, passKey]);
-
-  const readable = items.filter((item) => item.envelope);
-  if (readable.length > 0) {
-    const newest = readable.reduce((a, b) => (a.envelope.ts > b.envelope.ts ? a : b));
-    if (newest.envelope.text === text) return { ok: true };
+  if (writeKey) {
+    const items = await openHistory(await readHistory(), [recentKey, passKey]);
+    const updated = await withCopy(items, envelope, writeKey);
+    if (updated !== items) await writeHistory(pruneRecent(updated));
+  } else if (config.inboxPublicKey) {
+    await addToInbox(envelope, config);
+  } else {
+    return { ok: false }; // a vault from an older version that hasn't been unlocked since
   }
-
-  const envelope = { text, ts: Date.now(), starred: false, folder: null };
-  if (rawText.length > MAX_CLIP_CHARS) envelope.truncated = true;
-  const entry = await sealEntry(envelope, writeKey, crypto.randomUUID());
-
-  // Copying something that is already in Recent moves it to the top.
-  const others = items.filter((item) => !(isRecent(item) && item.envelope.text === text));
-  await writeHistory(pruneRecent([...others, { entry, envelope }]));
   return { ok: true };
 }
 
@@ -567,34 +723,78 @@ async function decryptAll() {
   };
 }
 
-async function setItemMeta(id, starred, folder) {
+// Everything that touches Saved needs the real passphrase key. Saved always
+// lives there, so there's nothing to add to or read from without it.
+async function openForEditing() {
   const config = await getConfig();
-  if (!config) return { ok: false };
-
-  // Any change to starred status needs the real passphrase key. Saved
-  // always lives there, so there's nothing to promote to or read from
-  // without it.
-  const { passKey, recentKey } = await getActiveKeys(config);
-  if (!passKey) return { ok: false, reason: "needs-unlock" };
-
+  const { passKey, recentKey } = config ? await getActiveKeys(config) : {};
+  if (!passKey) return null;
   const items = await openHistory(await readHistory(), [passKey, recentKey]);
-  const item = items.find((i) => i.entry.id === id);
-  if (!item?.envelope) return { ok: false, reason: "not-found" };
+  return { passKey, recentKey, items };
+}
 
-  const { envelope } = item;
-  if (starred && !envelope.starred && items.filter(isSaved).length >= SAVED_LIMIT) {
+// Stars, moves, edits, or (without an id) writes a new item, all into Saved.
+// Fields that are left out keep the value they had.
+async function saveItem({ id, text, folder, label, hidden }) {
+  const vault = await openForEditing();
+  if (!vault) return { ok: false, reason: "needs-unlock" };
+  const { passKey, items } = vault;
+
+  let item = items.find((i) => i.entry.id === id);
+  if (id && !item?.envelope) return { ok: false, reason: "not-found" };
+  if (!item?.envelope.starred && items.filter(isSaved).length >= SAVED_LIMIT) {
     return { ok: false, reason: "saved-full", limit: SAVED_LIMIT };
   }
+  if (!item) {
+    item = { entry: { id: crypto.randomUUID() }, envelope: { text: "", ts: Date.now(), folder: null } };
+    items.push(item);
+  }
 
-  const folderName = typeof folder === "string" ? folder.trim().slice(0, MAX_FOLDER_CHARS) : "";
-  envelope.starred = starred;
-  if (starred) envelope.folder = folderName || envelope.folder || "General";
-  // An unstarred item rejoins Recent, where the oldest entries are pruned.
-  // Keeping its original timestamp would delete it right away once Recent is full.
-  else envelope.ts = Date.now();
+  const { envelope } = item;
+  if (typeof text === "string" && text !== envelope.text) {
+    envelope.text = text.slice(0, MAX_CLIP_CHARS);
+    delete envelope.truncated;
+  }
+  if (!envelope.text.trim()) return { ok: false, reason: "empty" };
+  envelope.starred = true;
+  envelope.folder = cleanName(folder) || envelope.folder || "General";
+  if (label !== undefined) envelope.label = cleanName(label);
+  if (hidden !== undefined) envelope.hidden = !!hidden;
 
-  item.entry = await sealEntry(envelope, starred ? passKey : recentKey || passKey, id);
-  await writeHistory(pruneRecent(items));
+  item.entry = await sealEntry(envelope, passKey, item.entry.id);
+  await writeHistory(items.map((i) => i.entry));
+  return { ok: true, id: item.entry.id };
+}
+
+async function unstarItem(id) {
+  const vault = await openForEditing();
+  if (!vault) return { ok: false, reason: "needs-unlock" };
+  const item = vault.items.find((i) => i.entry.id === id);
+  if (!item?.envelope) return { ok: false, reason: "not-found" };
+
+  item.envelope.starred = false;
+  // It rejoins Recent, where the oldest entries are pruned. Keeping its original
+  // timestamp would delete it right away once Recent is full.
+  item.envelope.ts = Date.now();
+  item.entry = await sealEntry(item.envelope, vault.recentKey || vault.passKey, id);
+  await writeHistory(pruneRecent(vault.items));
+  return { ok: true };
+}
+
+// Renaming to a folder that already exists merges the two.
+async function renameFolder(from, to) {
+  const name = cleanName(to);
+  if (!name) return { ok: false, reason: "empty" };
+  const vault = await openForEditing();
+  if (!vault) return { ok: false, reason: "needs-unlock" };
+
+  const entries = await Promise.all(
+    vault.items.map((item) => {
+      if (!isSaved(item) || (item.envelope.folder || "General") !== from) return item.entry;
+      return sealEntry({ ...item.envelope, folder: name }, vault.passKey, item.entry.id);
+    })
+  );
+  await writeHistory(entries);
   return { ok: true };
 }
 
@@ -623,13 +823,9 @@ async function restoreItem(entry) {
 }
 
 async function clearRecent() {
-  const config = await getConfig();
-  if (!config) return { ok: false };
-  const { passKey, recentKey } = await getActiveKeys(config);
-  if (!passKey) return { ok: false, reason: "needs-unlock" };
-
-  const items = await openHistory(await readHistory(), [passKey, recentKey]);
-  await writeHistory(items.filter((item) => !isRecent(item)).map((item) => item.entry));
+  const vault = await openForEditing();
+  if (!vault) return { ok: false, reason: "needs-unlock" };
+  await writeHistory(vault.items.filter((item) => !isRecent(item)).map((item) => item.entry));
   await refreshBadge();
   return { ok: true };
 }
@@ -649,9 +845,11 @@ async function exportBackup() {
   // Recent goes into the file under the passphrase key too, whatever the
   // setting says, so the file is useless without the passphrase.
   const history = await rekeyHistory(await readHistory(), [passKey, recentKey], passKey, null);
+  // The inbox is empty while unlocked, so its keys have no business in the file.
+  const { inboxPublicKey, inboxPrivateKey, ...portable } = config;
   return {
     ok: true,
-    backup: { format: "safeclip-backup", version: 4, exportedAt: Date.now(), config, history },
+    backup: { format: "safeclip-backup", version: 4, exportedAt: Date.now(), config: portable, history },
   };
 }
 
@@ -758,8 +956,9 @@ async function importBackup({ backup, mode, backupPassphrase, currentPassphrase 
     fresh?.key
   );
   const changes = {
-    config: parsed.config,
+    config: { ...parsed.config, ...(await createInboxKeys(backupKey)) },
     history: sortForStorage(history),
+    inbox: [],
     unlockState: { failedAttempts: 0, lockoutUntil: null },
   };
   if (fresh) changes.recentKeyJwk = fresh.jwk;
@@ -810,11 +1009,11 @@ async function mergeItems(incoming, config, passKey) {
 // A content script runs inside the web page's process, so a compromised page
 // could send anything a content script can. All it may do is hand in a copy.
 const CONTENT_SCRIPT_HANDLERS = {
-  CLIP_COPY: (msg) => addClip(msg.text),
+  CLIP_COPY: (msg, sender) => addClip(msg.text, [sender.origin, msg.page]),
 };
 
 const POPUP_HANDLERS = {
-  GET_STATUS: () => getStatus(),
+  GET_STATUS: (msg) => getStatus(msg.page),
   SETUP_PASSPHRASE: (msg) => setupPassphrase(msg.passphrase, !!msg.allowRecentWithoutPassphrase),
   UNLOCK: (msg) => unlockWithPassphrase(msg.passphrase),
   LOCK_NOW: () => lockNow().then(() => ({ ok: true })),
@@ -824,10 +1023,13 @@ const POPUP_HANDLERS = {
 
   SET_AUTO_LOCK_MINUTES: (msg) => setAutoLockMinutes(msg.minutes),
   SET_ALLOW_RECENT_WITHOUT_PASSPHRASE: (msg) => setAllowRecentWithoutPassphrase(!!msg.value),
-  SET_PAUSED: (msg) => setPaused(!!msg.value),
+  SET_PAUSED: (msg) => setPaused(!!msg.value, msg.minutes),
+  SET_SITE_IGNORED: (msg) => setSiteIgnored(msg.site, !!msg.value),
 
   DECRYPT_ALL: () => decryptAll(),
-  SET_ITEM_META: (msg) => setItemMeta(msg.id, !!msg.starred, msg.folder),
+  SAVE_ITEM: (msg) => saveItem(msg),
+  UNSTAR_ITEM: (msg) => unstarItem(msg.id),
+  RENAME_FOLDER: (msg) => renameFolder(msg.from, msg.to),
   DELETE_ITEM: (msg) => deleteItem(msg.id),
   RESTORE_ITEM: (msg) => restoreItem(msg.entry),
   CLEAR_RECENT: () => clearRecent(),
@@ -844,7 +1046,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   const handlers = fromPopup ? POPUP_HANDLERS : CONTENT_SCRIPT_HANDLERS;
   if (!Object.hasOwn(handlers, msg?.type)) return false;
 
-  enqueue(() => handlers[msg.type](msg)).then(sendResponse, async (error) => {
+  enqueue(() => handlers[msg.type](msg, sender)).then(sendResponse, async (error) => {
     const full = /quota/i.test(error?.message);
     if (full && msg.type === "CLIP_COPY") await showFullBadge();
     sendResponse({ ok: false, reason: full ? "storage-full" : "error" });

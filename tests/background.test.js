@@ -66,7 +66,7 @@ function startSafeClip(stored) {
       return Date.now() + clock.offset;
     }
   }
-  const context = { chrome, crypto, TextEncoder, TextDecoder, btoa, atob, Date: FakeDate, console };
+  const context = { chrome, crypto, URL, TextEncoder, TextDecoder, btoa, atob, Date: FakeDate, console };
   context.self = { location: { origin: ORIGIN } };
   vm.runInNewContext(SOURCE, context);
 
@@ -81,17 +81,16 @@ function startSafeClip(stored) {
     local,
     session,
     send,
-    copy: (text) => send({ type: "CLIP_COPY", text }, PAGE),
+    copy: (text, page = PAGE.origin, sender = PAGE) => send({ type: "CLIP_COPY", text, page }, sender),
     setup: (allowRecent = false) =>
       send({ type: "SETUP_PASSPHRASE", passphrase: PASS, allowRecentWithoutPassphrase: allowRecent }),
     unlock: (passphrase = PASS) => send({ type: "UNLOCK", passphrase }),
     lock: () => send({ type: "LOCK_NOW" }),
-    ringAlarm: () => listeners.alarm({ name: "safeclip-auto-lock" }),
+    ringAlarm: (name = "safeclip-auto-lock") => listeners.alarm({ name }),
     items: async () => (await send({ type: "DECRYPT_ALL" })).history.sort((a, b) => b.ts - a.ts),
     texts: async () => (await app.items()).map((item) => item.text),
     find: async (text) => (await app.items()).find((item) => item.text === text),
-    star: async (text, folder = "Work") =>
-      send({ type: "SET_ITEM_META", id: (await app.find(text)).id, starred: true, folder }),
+    star: async (text, folder = "Work") => send({ type: "SAVE_ITEM", id: (await app.find(text)).id, folder }),
     // Each copy gets its own timestamp, the way real ones do.
     copyAll: async (texts) => {
       for (const text of texts) {
@@ -155,10 +154,53 @@ test("copies survive a lock and unlock, exactly as copied", async () => {
   assert.deepEqual(await app.texts(), ["  indented code\n    more\n"]);
 });
 
+test("copies made while locked are sealed, and show up after unlocking", async () => {
+  const app = startSafeClip();
+  await app.setup();
+  await app.copy("before");
+  await app.lock();
+  await app.copyAll(["pin 4821", "before", "pin 4821"]);
+
+  assert.equal((await app.send({ type: "GET_STATUS" })).waiting, 3);
+  assert.deepEqual(await app.texts(), []);
+  const { inbox, config } = app.local.dump();
+  assert.ok(!inbox.some((sealed) => /4821/.test(atob(sealed.data))));
+  assert.equal(new Set(inbox.map((sealed) => sealed.senderKey)).size, 3);
+  assert.ok(config.inboxPublicKey && !JSON.stringify(config).includes('"d"'));
+
+  await app.unlock();
+  assert.deepEqual(await app.texts(), ["pin 4821", "before"]);
+  assert.deepEqual(app.local.dump().inbox, []);
+});
+
+test("the inbox keeps the newest 100, skips damaged ones, and survives a failed write", async () => {
+  const app = startSafeClip();
+  await app.setup();
+  await app.lock();
+  await app.copyAll(numbered("clip", 103));
+  const { inbox } = app.local.dump();
+  assert.equal(inbox.length, 100);
+  inbox[0].data = inbox[1].data;
+  await app.local.set({ inbox });
+
+  const set = app.local.set;
+  app.local.set = async (changes) => {
+    if (changes.history) throw new Error("quota");
+    return set(changes);
+  };
+  assert.equal((await app.unlock()).ok, true);
+  assert.equal(app.local.dump().inbox.length, 100);
+  app.local.set = set;
+  await app.lock();
+  await app.unlock();
+  const texts = await app.texts();
+  assert.deepEqual([texts.length, texts[0], texts.at(-1)], [99, "clip 102", "clip 4"]);
+});
+
 test("copies arriving at the same time are all kept", async () => {
   const app = startSafeClip();
   await app.setup();
-  await Promise.all(numbered("burst", 10).map(app.copy));
+  await Promise.all(numbered("burst", 10).map((text) => app.copy(text)));
   assert.equal((await app.texts()).length, 10);
 });
 
@@ -169,15 +211,18 @@ test("copying something again moves it to the top instead of adding it twice", a
   assert.deepEqual(await app.texts(), ["a", "b"]);
 });
 
-test("Recent keeps the newest 30 and never pushes out Saved", async () => {
+test("Recent keeps the newest 100 and never pushes out Saved", async () => {
   const app = startSafeClip();
   await app.setup();
   await app.copy("keep me");
   await app.star("keep me");
-  await app.copyAll(numbered("clip", 35));
+  await app.copyAll(numbered("clip", 105));
   const texts = await app.texts();
-  assert.equal(texts.length, 31);
-  assert.ok(texts.includes("keep me") && texts.includes("clip 34") && !texts.includes("clip 4"));
+  assert.equal(texts.length, 101);
+  assert.ok(texts.includes("keep me") && texts.includes("clip 104") && !texts.includes("clip 4"));
+  // An unstarred item is old, but must not be pruned on the spot.
+  await app.send({ type: "UNSTAR_ITEM", id: (await app.find("keep me")).id });
+  assert.deepEqual([(await app.texts())[0], (await app.texts()).length], ["keep me", 100]);
 });
 
 test("a clip over the limit is cut and marked as such", async () => {
@@ -215,7 +260,7 @@ test("a web page can hand in a copy and nothing else", async () => {
   await app.copy("secret");
   for (const type of [
     "GET_STATUS", "DECRYPT_ALL", "EXPORT_BACKUP", "SETUP_PASSPHRASE", "UNLOCK", "LOCK_NOW", "ERASE_EVERYTHING",
-    "CLEAR_RECENT", "DELETE_ITEM", "SET_PAUSED", "IMPORT_BACKUP", "toString", "__proto__",
+    "CLEAR_RECENT", "DELETE_ITEM", "SAVE_ITEM", "SET_PAUSED", "SET_SITE_IGNORED", "IMPORT_BACKUP", "toString", "__proto__",
   ]) {
     assert.equal(await app.send({ type }, PAGE), undefined, type);
   }
@@ -305,6 +350,75 @@ test("paused means nothing is recorded", async () => {
   assert.deepEqual(await app.texts(), ["public"]);
 });
 
+test("a timed pause ends by itself", async () => {
+  const app = startSafeClip();
+  await app.setup();
+  await app.send({ type: "SET_PAUSED", value: true, minutes: 10 });
+  await app.copy("private");
+  app.clock.offset += 10 * 60 * 1000;
+  assert.equal((await app.send({ type: "GET_STATUS" })).paused, false);
+  app.ringAlarm("safeclip-resume");
+  await app.copy("public");
+  assert.equal(app.badge.text, "");
+  assert.deepEqual(await app.texts(), ["public"]);
+});
+
+test("ignored sites are never recorded, wherever the copy happens in them", async () => {
+  const app = startSafeClip();
+  await app.setup();
+  const ignore = (site, value = true) => app.send({ type: "SET_SITE_IGNORED", site, value });
+  assert.equal((await ignore("https://www.Bank.nl/login?x=1")).ok, true);
+  await ignore("bank.nl");
+  assert.equal((await ignore("not a site")).reason, "not-a-site");
+  const status = await app.send({ type: "GET_STATUS", page: "my.bank.nl" });
+  assert.deepEqual([status.ignoredSites, status.pageIgnored], [["bank.nl"], true]);
+
+  const frame = (origin) => ({ ...PAGE, origin });
+  await app.copy("on the site", "https://bank.nl", frame("https://bank.nl"));
+  await app.copy("on a subdomain", "https://my.bank.nl", frame("https://my.bank.nl"));
+  await app.copy("in a frame on the site", "https://bank.nl", frame("https://widgets.com"));
+  await app.copy("in a frame of the site", "https://shop.com", frame("https://bank.nl"));
+  await app.copy("in a sandboxed frame", "https://bank.nl", frame("null"));
+  assert.deepEqual(await app.texts(), []);
+  await app.copy("lookalike", "https://notbank.nl", frame("https://notbank.nl"));
+  await ignore("bank.nl", false);
+  await app.copy("allowed again", "https://bank.nl", frame("https://bank.nl"));
+  assert.deepEqual((await app.texts()).sort(), ["allowed again", "lookalike"]);
+});
+
+test("saved items can be written, edited, hidden and moved", async () => {
+  const app = startSafeClip();
+  await app.setup();
+  const save = (changes) => app.send({ type: "SAVE_ITEM", ...changes });
+  const { id } = await save({ text: "1234", folder: " Codes ", label: "Front door", hidden: true });
+  assert.equal((await save({ text: "  " })).reason, "empty");
+  assert.equal((await save({ id: "nope", folder: "x" })).reason, "not-found");
+
+  const [item] = await app.items();
+  const { ts, ...fields } = item;
+  assert.deepEqual(fields, { id, text: "1234", starred: true, folder: "Codes", label: "Front door", hidden: true });
+  await save({ id, folder: "Home" });
+  assert.deepEqual(await app.items(), [{ ...item, folder: "Home" }], "fields left out stay as they were");
+  await save({ id, text: "5678", label: "", hidden: false });
+  assert.deepEqual(await app.items(), [{ id, ts, text: "5678", starred: true, folder: "Home" }]);
+
+  await app.lock();
+  assert.equal((await save({ text: "x" })).reason, "needs-unlock");
+});
+
+test("renaming a folder moves everything in it, into an existing one too", async () => {
+  const app = startSafeClip();
+  await app.setup();
+  for (const [text, folder] of [["a", "Work"], ["b", "Work"], ["c", "Home"]]) {
+    await app.send({ type: "SAVE_ITEM", text, folder });
+  }
+  await app.copy("recent");
+  assert.equal((await app.send({ type: "RENAME_FOLDER", from: "Work", to: " " })).reason, "empty");
+  await app.send({ type: "RENAME_FOLDER", from: "Work", to: "Home" });
+  const folders = Object.fromEntries((await app.items()).map((item) => [item.text, item.folder]));
+  assert.deepEqual(folders, { a: "Home", b: "Home", c: "Home", recent: null });
+});
+
 test("delete can be undone, clear and erase do what they say", async () => {
   const app = startSafeClip();
   await app.setup();
@@ -326,10 +440,11 @@ test("what is on disk gives away neither text, length, nor order", async () => {
   await app.setup();
   await app.copyAll(["1234", "a much longer clip than the first one", ...numbered("n", 12)]);
   await app.star("1234", "Bank");
+  await app.send({ type: "SAVE_ITEM", id: (await app.find("1234")).id, label: "Pincode" });
   const { history } = app.local.dump();
   assert.equal(new Set(history.map((entry) => entry.data.length)).size, 1);
   assert.deepEqual(history.map((e) => e.id), history.map((e) => e.id).sort());
-  assert.ok(!/1234|Bank|starred/.test(JSON.stringify(history.map((e) => atob(e.data)))));
+  assert.ok(!/1234|Bank|Pincode|starred/.test(JSON.stringify(history.map((e) => atob(e.data)))));
 });
 
 test("a failed write changes nothing and is reported", async () => {
@@ -382,6 +497,7 @@ test("a backup never contains the Recent key, and needs an unlocked vault", asyn
   await app.copy("scratch");
   const { backup } = await app.send({ type: "EXPORT_BACKUP" });
   assert.ok(!JSON.stringify(backup).includes(app.local.dump().recentKeyJwk.k));
+  assert.ok(!/inbox/i.test(JSON.stringify(backup)));
   await app.lock();
   assert.equal((await app.send({ type: "EXPORT_BACKUP" })).reason, "needs-unlock");
 });
@@ -418,6 +534,7 @@ test("replacing takes both passphrases, and changes nothing if either is wrong",
   const app = startSafeClip();
   await app.setup();
   await app.copy("mine");
+  assert.equal((await app.send({ type: "SET_SITE_IGNORED", site: "bank.nl", value: true })).ok, true);
   const before = app.local.dump().history;
   const replace = (currentPassphrase, backupPassphrase) =>
     app.send({ type: "IMPORT_BACKUP", mode: "replace", backup, currentPassphrase, backupPassphrase });
@@ -432,6 +549,34 @@ test("replacing takes both passphrases, and changes nothing if either is wrong",
   await app.lock();
   assert.deepEqual(await app.texts(), ["theirs"]);
   assert.equal((await app.unlock("backup passphrase")).ok, true);
+});
+
+test("copies made while locked still work after restoring, and after a new passphrase", async () => {
+  const backup = await backupWith(["theirs"], []);
+  const app = startSafeClip();
+  await app.send({ type: "IMPORT_BACKUP", backup, backupPassphrase: "backup passphrase" });
+  await app.lock();
+  await app.copy("sealed 1");
+  await app.unlock("backup passphrase");
+  await app.send({ type: "ROTATE_PASSPHRASE", oldPassphrase: "backup passphrase", newPassphrase: PASS });
+  await app.lock();
+  await app.copy("sealed 2");
+  await app.unlock();
+  assert.deepEqual((await app.texts()).sort(), ["sealed 1", "sealed 2", "theirs"]);
+});
+
+test("a vault without inbox keys gets them on the next unlock", async () => {
+  const app = startSafeClip();
+  await app.setup();
+  await app.lock();
+  const { inboxPublicKey, inboxPrivateKey, ...config } = app.local.dump().config;
+  await app.local.set({ config });
+  await app.copy("nowhere to go");
+  await app.unlock();
+  await app.lock();
+  await app.copy("sealed");
+  await app.unlock();
+  assert.deepEqual(await app.texts(), ["sealed"]);
 });
 
 test("a 1.0.1 backup restores on a fresh install, without reusing its Recent key", async () => {

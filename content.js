@@ -31,12 +31,25 @@
     try {
       // One character over the limit tells the background script it was longer.
       const clipped = text.slice(0, MAX_CLIP_CHARS + 1);
-      chrome.runtime.sendMessage({ type: "CLIP_COPY", text: clipped }).catch(() => {});
+      const msg = { type: "CLIP_COPY", text: clipped, page: getPageOrigin() };
+      chrome.runtime.sendMessage(msg).catch(() => {});
     } catch (e) {
       // SafeClip was updated or removed while this page was open, which cuts
       // this script off until the page reloads. Nothing to recover.
     }
   }
+
+  // The site in the address bar, also when this runs in a frame inside it.
+  function getPageOrigin() {
+    const parents = location.ancestorOrigins;
+    return parents?.length ? parents[parents.length - 1] : location.origin;
+  }
+
+  // The popup asks this to offer ignoring the site, and to tell whether
+  // SafeClip can hear this page at all.
+  chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+    if (msg?.type === "GET_PAGE") sendResponse({ page: getPageOrigin() });
+  });
 
   let clip = { text: "" };
 
